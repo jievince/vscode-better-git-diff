@@ -37,6 +37,7 @@ export interface I18nStrings {
     defaultBadge: string;
     currentBadge: string;
     commitRangeHint: string;
+    selectRangeLabel: string;
     commitsRangeLabel: string;
     rangeSelectedLabel: string;
     applyLabel: string;
@@ -92,7 +93,8 @@ const ZH: I18nStrings = {
     useCustomBase: '使用 "{ref}" 作为基线',
     defaultBadge: '默认',
     currentBadge: '当前',
-    commitRangeHint: '点击查看单个提交 · 勾选首尾选择区间',
+    commitRangeHint: '勾选起止两个提交以选择区间',
+    selectRangeLabel: '选区间',
     commitsRangeLabel: '{n} 个提交 · {from}..{to}',
     rangeSelectedLabel: '已选 {n} 个提交',
     applyLabel: '确定',
@@ -148,7 +150,8 @@ const EN: I18nStrings = {
     useCustomBase: 'Use "{ref}" as baseline',
     defaultBadge: 'default',
     currentBadge: 'current',
-    commitRangeHint: 'Click for single · Check start & end for range',
+    commitRangeHint: 'Check start & end commits for a range',
+    selectRangeLabel: 'Range',
     commitsRangeLabel: '{n} commits · {from}..{to}',
     rangeSelectedLabel: '{n} commits selected',
     applyLabel: 'Apply',

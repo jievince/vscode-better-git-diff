@@ -472,15 +472,18 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         }
 
         try {
-            const head = await repo.getHEAD().catch(() => ({ type: 0, name: undefined, commit: undefined }));
-            this.isUnbornHead = !head.commit;
+            const [head, headCommit] = await Promise.all([
+                repo.getHEAD().catch(() => ({ type: 0, name: undefined, commit: undefined })),
+                repo.exec(['rev-parse', '--verify', 'HEAD']).then(r => r.stdout.trim()).catch(() => ''),
+            ]);
+            this.isUnbornHead = !headCommit;
             if (this.isUnbornHead && !this.emptyTreeId) {
                 this.emptyTreeId = await getEmptyTreeId(repo);
             }
 
-            const headRef = head.name || head.commit || 'HEAD';
-            const newBranch = head.name || (head.commit ? head.commit.slice(0, 7) : 'HEAD');
-            const nextMetaKey = `${this.activeRepoRoot}|${head.name || ''}|${head.commit || ''}`;
+            const headRef = head.name || headCommit || 'HEAD';
+            const newBranch = head.name || (headCommit ? headCommit.slice(0, 7) : 'HEAD');
+            const nextMetaKey = `${this.activeRepoRoot}|${head.name || ''}|${headCommit}`;
             const needMeta = forceMeta || nextMetaKey !== this.metaCacheKey;
 
             if (newBranch !== this.currentBranch) {
@@ -937,7 +940,12 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   .pill .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
   .pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mode-pill { flex-shrink: 0; }
-  .base-pill { min-width: 44px; flex: 0 1 auto; padding: 2px 8px; }
+  .base-row {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  .base-pill { min-width: 0; max-width: 100%; padding: 2px 8px; }
 
   .stats {
     display: inline-flex;
@@ -1059,14 +1067,31 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     border-radius: 10px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.22);
     padding: 4px;
-    max-height: 75vh;
+    max-height: min(320px, calc(100vh - 68px));
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
-  .dropdown.mode-menu { left: 8px; right: auto; width: 122px; }
+  .dropdown.mode-menu { left: 8px; right: auto; width: 122px; overflow-y: visible; }
   .dropdown.side-submenu { left: 134px; right: 8px; z-index: 55; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
   .dropdown.commits-menu { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
-  .commits-head { padding: 6px 6px 2px 6px; flex-shrink: 0; }
-  .commits-scroll { overflow-y: auto; padding: 0 4px 4px 4px; flex: 1; min-height: 0; }
+  .commits-head { padding: 6px 6px 4px 6px; flex-shrink: 0; }
+  .commits-head-row { display: flex; align-items: center; gap: 5px; }
+  .commits-head-row .search-box { margin-bottom: 0; flex: 1; min-width: 0; }
+  .range-toggle-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .range-toggle-btn:hover { background: var(--hover); color: var(--vscode-foreground); }
+  .range-toggle-btn.active { border-color: var(--accent); color: var(--accent); background: var(--hover); }
+  .commits-scroll { overflow-y: auto; overscroll-behavior: contain; padding: 0 4px 4px 4px; flex: 1; min-height: 0; }
   .commit-cb {
     width: 14px;
     height: 14px;
@@ -1328,8 +1353,9 @@ let state = null;
 let openMenu = null; // null | 'mode' | 'commits' | 'base' | 'worktree'
 let commitsSubmenuOpen = false;
 let submenuTimer = null;
-let rangeAnchorIdx = null; // hotel check-in index in state.recentCommits
-let rangeEndIdx = null;    // hotel check-out index in state.recentCommits
+let commitRangeMode = false; // toggled via "Range" button
+let rangeAnchorIdx = null;   // hotel check-in index in state.recentCommits
+let rangeEndIdx = null;      // hotel check-out index in state.recentCommits
 let dropdownTop = 38;
 let ctxMenu = null; // null | { x, y, path, status }
 let copiedJustNow = false;
@@ -1525,6 +1551,7 @@ function renderTreeNodes(node, depth) {
 }
 
 function resetRangeDraft() {
+  commitRangeMode = false;
   rangeAnchorIdx = null;
   rangeEndIdx = null;
 }
@@ -1598,13 +1625,14 @@ function renderToolbar() {
       + '</div>'
     : '';
 
+  const targetRow = targetPill ? '<div class="base-row">' + targetPill + '</div>' : '';
+
   el.innerHTML = '<div class="toolbar">'
     + '  <div class="row">'
     + '    <div class="row-left">'
     + '      <button class="pill mode-pill" data-act="openModeMenu">'
     + '        <span class="pill-text">' + esc(modeLabel) + '</span><span class="chev">▾</span>'
     + '      </button>'
-    + '      ' + targetPill
     + '      ' + totalStats
     + '    </div>'
     + '    <div class="row-actions">'
@@ -1625,6 +1653,7 @@ function renderToolbar() {
     + '      </button>'
     + '    </div>'
     + '  </div>'
+    + '  ' + targetRow
     + '  ' + filterBar
     + '  ' + reviewBar
     + '</div>';
@@ -1642,8 +1671,11 @@ function renderCommitsPanelContent() {
     : indexedCommits;
 
   let html = '<div class="commits-head">'
+    + '<div class="commits-head-row">'
     + '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
-    + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>'
+    + '<button class="range-toggle-btn' + (commitRangeMode ? ' active' : '') + '" data-act="toggleRangeMode">' + esc(t.selectRangeLabel) + '</button>'
+    + '</div>'
+    + (commitRangeMode ? '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>' : '')
     + '</div>'
     + '<div class="commits-scroll">';
 
@@ -1651,26 +1683,26 @@ function renderCommitsPanelContent() {
     html += '<div class="empty" style="padding:12px">' + esc(t.noCommits) + '</div>';
   } else {
     for (const { c, idx } of filteredCommits) {
-      const checked = draftBounds
-        ? (idx >= draftBounds.start && idx <= draftBounds.end)
-        : (activeSet.size > 1 && activeSet.has(c.hash));
-      const highlighted = draftBounds ? checked : activeSet.has(c.hash);
-      html += '<div class="menu-item' + (highlighted ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
-        + '<span class="commit-cb' + (checked ? ' checked' : '') + '" data-commit-check="' + idx + '">' + (checked ? '✓' : '') + '</span>'
+      const checked = draftBounds ? (idx >= draftBounds.start && idx <= draftBounds.end) : false;
+      const highlighted = commitRangeMode ? checked : activeSet.has(c.hash);
+      html += '<div class="menu-item' + (highlighted ? ' in-range' : '') + '"'
+        + (commitRangeMode ? ' data-commit-check="' + idx + '"' : ' data-commit="' + esc(c.hash) + '"')
+        + ' title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
+        + (commitRangeMode ? '<span class="commit-cb' + (checked ? ' checked' : '') + '">' + (checked ? '✓' : '') + '</span>' : '')
         + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
-        + '<span class="menu-item-detail">' + (!draftBounds && activeSet.has(c.hash) && activeSet.size === 1 ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
+        + '<span class="menu-item-detail">' + (!commitRangeMode && activeSet.has(c.hash) ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
         + '</div>';
     }
   }
   html += '</div>';
 
-  if (draftBounds) {
-    const count = draftBounds.end - draftBounds.start + 1;
+  if (commitRangeMode) {
+    const count = draftBounds ? (draftBounds.end - draftBounds.start + 1) : 0;
     html += '<div class="range-footer">'
       + '<span class="range-count">' + esc(t.rangeSelectedLabel.replace('{n}', String(count))) + '</span>'
       + '<div class="range-actions">'
       + '<button class="range-btn" data-act="cancelRange">' + esc(t.cancelLabel) + '</button>'
-      + '<button class="range-btn primary" data-act="applyRange">' + esc(t.applyLabel) + '</button>'
+      + '<button class="range-btn primary" data-act="applyRange"' + (count === 0 ? ' disabled style="opacity:0.45;cursor:default"' : '') + '>' + esc(t.applyLabel) + '</button>'
       + '</div></div>';
   }
   return html;
@@ -1891,6 +1923,12 @@ document.getElementById('app').addEventListener('click', e => {
         commitsSubmenuOpen = false;
         ctxMenu = null;
         resetRangeDraft();
+        renderOverlays();
+        return;
+      case 'toggleRangeMode':
+        commitRangeMode = !commitRangeMode;
+        rangeAnchorIdx = null;
+        rangeEndIdx = null;
         renderOverlays();
         return;
       case 'cancelRange':
