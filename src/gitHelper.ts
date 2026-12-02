@@ -190,30 +190,35 @@ export async function getDefaultBranch(repo: Repository, head: Ref, existingRefs
     }
 
     // 3. Pick the candidate with the nearest merge-base to HEAD (smallest commit distance),
-    // breaking ties by mainline priority (upstream/* > origin/* > local).
-    let bestRef: string | undefined;
-    let bestDistance = Number.POSITIVE_INFINITY;
-    let bestPriority = Number.POSITIVE_INFINITY;
-
-    for (const candidate of candidates) {
+    // breaking ties by mainline priority (upstream/* > origin/* > local). Run in parallel.
+    const scored = await Promise.all(candidates.map(async candidate => {
         try {
             const mergeBase = await repo.getMergeBase(headRef, candidate);
             if (!mergeBase) {
-                continue;
+                return undefined;
             }
             const countRes = await repo.exec(['rev-list', '--count', `${mergeBase}..${headRef}`]);
             const distance = parseInt(countRes.stdout.trim(), 10);
             if (Number.isNaN(distance)) {
-                continue;
+                return undefined;
             }
-            const priority = mainlinePriorityScore(candidate);
-            if (distance < bestDistance || (distance === bestDistance && priority < bestPriority)) {
-                bestDistance = distance;
-                bestPriority = priority;
-                bestRef = candidate;
-            }
+            return { candidate, distance, priority: mainlinePriorityScore(candidate) };
         } catch {
-            // merge-base failed (e.g. shallow clone or unrelated history), try next candidate
+            return undefined;
+        }
+    }));
+
+    let bestRef: string | undefined;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let bestPriority = Number.POSITIVE_INFINITY;
+    for (const item of scored) {
+        if (!item) {
+            continue;
+        }
+        if (item.distance < bestDistance || (item.distance === bestDistance && item.priority < bestPriority)) {
+            bestDistance = item.distance;
+            bestPriority = item.priority;
+            bestRef = item.candidate;
         }
     }
 
@@ -456,19 +461,36 @@ export async function getDiffStatuses(repo: Repository, ref: string, findRenames
         diffArgs.push(ref);
     }
     diffArgs.push('--');
-    const diffResult = await repo.exec(diffArgs);
-    
-    let untrackedStatuses: IDiffStatus[] = [];
-    if (!omitUntrackedFiles && !omitUnstagedChanges) {
-        let untrackedResult = await repo.exec(['ls-files', '-z', '--others', '--exclude-standard']);
-        untrackedStatuses = untrackedResult.stdout.split('\0')
-            .slice(0, -1)
-            .map(line => new DiffStatus(repoRoot, 'U' as 'U', line, undefined, MODE_EMPTY, MODE_REGULAR_FILE));
+
+    const numstatArgs = [...AUTO_REFRESH_INDEX_ARGS, 'diff', '--numstat', renamesFlag];
+    if (omitUnstagedChanges) {
+        numstatArgs.push('--cached');
     }
+    if (ref !== '') {
+        numstatArgs.push(ref);
+    }
+    numstatArgs.push('--');
+
+    // Run diff --raw, ls-files (untracked), and diff --numstat in parallel
+    const [diffResult, untrackedResult, numstatResult] = await Promise.all([
+        repo.exec(diffArgs),
+        (!omitUntrackedFiles && !omitUnstagedChanges)
+            ? repo.exec(['ls-files', '-z', '--others', '--exclude-standard'])
+            : Promise.resolve(undefined),
+        showDiffStats
+            ? repo.exec(numstatArgs)
+            : Promise.resolve(undefined),
+    ]);
+
+    const untrackedStatuses: IDiffStatus[] = untrackedResult
+        ? untrackedResult.stdout.split('\0')
+            .slice(0, -1)
+            .map(line => new DiffStatus(repoRoot, 'U' as 'U', line, undefined, MODE_EMPTY, MODE_REGULAR_FILE))
+        : [];
 
     const diffStatuses = parseDiffRawOutput(repoRoot, diffResult.stdout);
 
-    const untrackedAbsPaths = new Set(untrackedStatuses.map(status => status.dstAbsPath))
+    const untrackedAbsPaths = new Set(untrackedStatuses.map(status => status.dstAbsPath));
 
     // If a file was removed (D in diff) but was then re-introduced and not committed yet,
     // then that file also appears as untracked (in ls-files). We need to decide which status to keep.
@@ -477,16 +499,7 @@ export async function getDiffStatuses(repo: Repository, ref: string, findRenames
 
     const statuses = filteredDiffStatuses.concat(untrackedStatuses);
 
-    if (showDiffStats) {
-        const numstatArgs = [...AUTO_REFRESH_INDEX_ARGS, 'diff', '--numstat', renamesFlag];
-        if (omitUnstagedChanges) {
-            numstatArgs.push('--cached');
-        }
-        if (ref !== '') {
-            numstatArgs.push(ref);
-        }
-        numstatArgs.push('--');
-        const numstatResult = await repo.exec(numstatArgs);
+    if (numstatResult) {
         const numstatMap = parseDiffNumstat(repoRoot, numstatResult.stdout);
         for (const entry of statuses) {
             const fileStats = numstatMap.get(entry.dstAbsPath) || numstatMap.get(entry.srcAbsPath);
@@ -500,7 +513,7 @@ export async function getDiffStatuses(repo: Repository, ref: string, findRenames
         }
     }
 
-    statuses.sort((s1, s2) => s1.dstAbsPath.localeCompare(s2.dstAbsPath))
+    statuses.sort((s1, s2) => s1.dstAbsPath.localeCompare(s2.dstAbsPath));
     return statuses;
 }
 
@@ -529,11 +542,15 @@ export async function diffTrees(repo: Repository, leftRef: string, rightRef: str
     const repoRoot = normalizePath(repo.root);
     const renamesFlag = findRenames ? `--find-renames=${renameThreshold}%` : '--no-renames';
 
-    const rawResult = await repo.exec(['diff', '--raw', '--abbrev=40', '-z', renamesFlag, leftRef, rightRef, '--']);
+    const [rawResult, numstatResult] = await Promise.all([
+        repo.exec(['diff', '--raw', '--abbrev=40', '-z', renamesFlag, leftRef, rightRef, '--']),
+        showDiffStats
+            ? repo.exec(['diff', '--numstat', renamesFlag, leftRef, rightRef, '--'])
+            : Promise.resolve(undefined),
+    ]);
     const statuses = parseDiffRawOutput(repoRoot, rawResult.stdout);
 
-    if (showDiffStats) {
-        const numstatResult = await repo.exec(['diff', '--numstat', renamesFlag, leftRef, rightRef, '--']);
+    if (numstatResult) {
         const numstatMap = parseDiffNumstat(repoRoot, numstatResult.stdout);
         for (const entry of statuses) {
             const fileStats = numstatMap.get(entry.dstAbsPath) || numstatMap.get(entry.srcAbsPath);

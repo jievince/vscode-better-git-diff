@@ -253,8 +253,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 void this.refresh();
             }
         }, undefined, this.disposables);
-
-        void this.refresh();
     }
 
     @debounce(450)
@@ -922,8 +920,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 2px 8px;
-    border-radius: var(--pill-radius);
+    padding: 2px 7px;
+    border-radius: 6px;
     border: 1px solid var(--border);
     background: var(--vscode-input-background, rgba(128,128,128,0.08));
     color: var(--vscode-foreground);
@@ -937,15 +935,69 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     line-height: 18px;
   }
   .pill:hover { background: var(--hover); }
-  .pill .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
+  .pill .chev, .mode-btn .chev, .sub-btn .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
   .pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mode-pill { flex-shrink: 0; }
-  .base-row {
+
+  /* Style C: Borderless bold mode trigger on Row 1 */
+  .mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px 2px 4px;
+    margin-left: -4px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--vscode-foreground);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    line-height: 18px;
+  }
+  .mode-btn:hover { background: var(--hover); }
+
+  /* Row 2: 6px lightweight rounded-rectangle triggers (target + worktree) */
+  .sub-row {
     display: flex;
     align-items: center;
+    justify-content: space-between;
+    gap: 6px;
     min-width: 0;
   }
-  .base-pill { min-width: 0; max-width: 100%; padding: 2px 8px; }
+  .sub-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--vscode-input-background, rgba(128,128,128,0.06));
+    color: var(--vscode-foreground);
+    font-size: 12px;
+    font-weight: 450;
+    cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 18px;
+  }
+  .sub-btn:hover { background: var(--hover); border-color: var(--muted); }
+  .sub-btn svg {
+    width: 12px;
+    height: 12px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: 0.72;
+    flex-shrink: 0;
+  }
+  .wt-btn { max-width: 46%; flex-shrink: 0; color: var(--muted); }
+  .wt-btn.non-primary { color: var(--vscode-foreground); border-color: var(--accent); }
 
   .stats {
     display: inline-flex;
@@ -1579,13 +1631,14 @@ function renderToolbar() {
 
   const activeWt = state.worktrees.find(w => w.active);
   const wtBtn = state.worktrees.length > 1 && activeWt
-    ? '<button class="icon-btn' + (!activeWt.isPrimary ? ' active' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
-      + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></button>'
+    ? '<button class="sub-btn wt-btn' + (!activeWt.isPrimary ? ' non-primary' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>'
+      + '<span class="pill-text">' + esc(activeWt.name) + '</span><span class="chev">▾</span></button>'
     : '';
 
   let targetPill = '';
   if (state.mode === 'branch') {
-    targetPill = '<button class="pill base-pill" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
+    targetPill = '<button class="sub-btn" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
       + '<span class="pill-text">' + esc(state.baseLabel || state.baseRef) + '</span>'
       + '<span class="chev">▾</span>'
       + '</button>';
@@ -1600,7 +1653,7 @@ function renderToolbar() {
     const commitPillTip = isRange
       ? state.selectedCommitEnd.shortHash + '..' + state.selectedCommit.shortHash
       : (state.selectedCommit.shortHash + ' · ' + state.selectedCommit.subject);
-    targetPill = '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(commitPillTip) + '">'
+    targetPill = '<button class="sub-btn" data-act="openCommitsMenu" title="' + esc(commitPillTip) + '">'
       + '<span class="pill-text">' + esc(commitPillLabel) + '</span>'
       + '<span class="chev">▾</span>'
       + '</button>';
@@ -1625,18 +1678,19 @@ function renderToolbar() {
       + '</div>'
     : '';
 
-  const targetRow = targetPill ? '<div class="base-row">' + targetPill + '</div>' : '';
+  const subRow = (targetPill || wtBtn)
+    ? '<div class="sub-row">' + targetPill + wtBtn + '</div>'
+    : '';
 
   el.innerHTML = '<div class="toolbar">'
     + '  <div class="row">'
     + '    <div class="row-left">'
-    + '      <button class="pill mode-pill" data-act="openModeMenu">'
+    + '      <button class="mode-btn" data-act="openModeMenu">'
     + '        <span class="pill-text">' + esc(modeLabel) + '</span><span class="chev">▾</span>'
     + '      </button>'
     + '      ' + totalStats
     + '    </div>'
     + '    <div class="row-actions">'
-    + '      ' + wtBtn
     + '      <button class="icon-btn" data-act="openAllChanges" title="' + esc(t.openAllDiffTip) + '">'
     + '        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="6" y1="9" x2="9" y2="9"/><line x1="15" y1="9" x2="18" y2="9"/><line x1="15" y1="13" x2="18" y2="13"/></svg>'
     + '      </button>'
@@ -1653,7 +1707,7 @@ function renderToolbar() {
     + '      </button>'
     + '    </div>'
     + '  </div>'
-    + '  ' + targetRow
+    + '  ' + subRow
     + '  ' + filterBar
     + '  ' + reviewBar
     + '</div>';
