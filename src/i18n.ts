@@ -36,10 +36,8 @@ export interface I18nStrings {
     useCustomBase: string;
     defaultBadge: string;
     currentBadge: string;
-    commitScopeSingle: string;
-    commitScopeSince: string;
-    commitScopeSingleTip: string;
-    commitScopeSinceTip: string;
+    commitRangeHint: string;
+    commitsRangeLabel: string;
     openAllDiffTip: string;
     viewTreeTip: string;
     viewListTip: string;
@@ -91,10 +89,8 @@ const ZH: I18nStrings = {
     useCustomBase: '使用 "{ref}" 作为基线',
     defaultBadge: '默认',
     currentBadge: '当前',
-    commitScopeSingle: '仅此提交',
-    commitScopeSince: '从此至今',
-    commitScopeSingleTip: '仅查看该单个 commit 的改动 (C~1 → C)',
-    commitScopeSinceTip: '以该 commit 为基线，查看至今的所有改动 (C → 当前)',
+    commitRangeHint: '单击查看单个提交 · Shift+点击选择范围',
+    commitsRangeLabel: '{n} 个提交 · {from}..{to}',
     openAllDiffTip: '一页查看全部改动 (PR Multi-File Diff)',
     viewTreeTip: '切换为目录树',
     viewListTip: '切换为平铺列表',
@@ -146,10 +142,8 @@ const EN: I18nStrings = {
     useCustomBase: 'Use "{ref}" as baseline',
     defaultBadge: 'default',
     currentBadge: 'current',
-    commitScopeSingle: 'Single',
-    commitScopeSince: 'Since',
-    commitScopeSingleTip: 'Only this commit (C~1 → C)',
-    commitScopeSinceTip: 'From this commit to working tree (C → now)',
+    commitRangeHint: 'Click for single commit · Shift+click for range',
+    commitsRangeLabel: '{n} commits · {from}..{to}',
     openAllDiffTip: 'Open All Changes (PR Multi-File Diff)',
     viewTreeTip: 'Switch to Tree View',
     viewListTip: 'Switch to List View',

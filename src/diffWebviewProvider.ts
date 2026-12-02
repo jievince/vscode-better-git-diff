@@ -21,7 +21,6 @@ import { NAMESPACE } from './constants';
 
 export type DiffMode = 'branch' | 'uncommitted' | 'unstaged' | 'staged' | 'commit';
 type BranchDiffStrategy = 'mergeBase' | 'direct';
-type CommitScope = 'single' | 'since';
 type ViewMode = 'tree' | 'list';
 type SortOrder = 'path' | 'changes' | 'status';
 
@@ -59,10 +58,12 @@ interface WebviewStatePayload {
     repoName: string;
     currentBranch: string;
     mode: DiffMode;
-    commitScope: CommitScope;
     baseRef: string;
     baseLabel: string;
     selectedCommit: IRecentCommitInfo | null;
+    selectedCommitEnd: IRecentCommitInfo | null;
+    selectedCommitCount: number;
+    selectedCommitHashes: string[];
     viewMode: ViewMode;
     sortOrder: SortOrder;
     totalInsertions: number;
@@ -86,12 +87,14 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     private activeRepoRoot = '';
     private currentBranch = '';
     private mode: DiffMode = 'branch';
-    private commitScope: CommitScope = 'single';
     private baseRef = '';
     private baseLabel = '';
     private mergeBase = '';
     private selectedCommit: IRecentCommitInfo | null = null;
+    private selectedCommitEnd: IRecentCommitInfo | null = null;
     private selectedCommitParent = '';
+    private isUnbornHead = false;
+    private emptyTreeId = '';
     private viewMode: ViewMode = 'tree';
     private sortOrder: SortOrder = 'path';
 
@@ -117,7 +120,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     ) {
         this.viewMode = this.globalState.get<ViewMode>('bdv.viewMode', 'tree');
         this.sortOrder = this.globalState.get<SortOrder>('bdv.sortOrder', 'path');
-        this.commitScope = this.globalState.get<CommitScope>('bdv.commitScope', 'single');
 
         this.disposables.push(
             this.gitApi.onDidOpenRepository(() => this.scheduleRefresh()),
@@ -169,11 +171,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                     case 'setMode':
                         await this.setMode(msg.mode as DiffMode);
                         break;
-                    case 'setCommitScope':
-                        await this.setCommitScope(msg.scope as CommitScope);
-                        break;
                     case 'selectCommit':
-                        await this.selectCommit(msg.hash as string);
+                        await this.selectCommit(msg.hash as string, Boolean(msg.extendRange));
                         break;
                     case 'setBase':
                         await this.setBase(msg.ref as string, msg.label as string | undefined);
@@ -230,7 +229,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 }
             } catch (e: any) {
                 this.log('Action failed', e);
-                this.error = e?.message || String(e);
+                this.error = this.formatGitError(e);
                 this.postState();
             }
         }, undefined, this.disposables);
@@ -251,10 +250,14 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         }
     }
 
+    private formatGitError(err: any): string {
+        const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+        return stderr || err?.message || String(err);
+    }
+
     private log(msg: string, err?: unknown) {
         if (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            this.outputChannel.appendLine(`${msg}: ${detail}`);
+            this.outputChannel.appendLine(`${msg}: ${this.formatGitError(err)}`);
         } else {
             this.outputChannel.appendLine(msg);
         }
@@ -273,6 +276,10 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         this.baseLabel = '';
         this.mergeBase = '';
         this.selectedCommit = null;
+        this.selectedCommitEnd = null;
+        this.selectedCommitParent = '';
+        this.isUnbornHead = false;
+        this.emptyTreeId = '';
 
         this.repoWatcher?.dispose();
         const gitApiRepo = this.gitApi.getRepository(Uri.file(norm));
@@ -295,8 +302,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         if (this.primaryRepoRoot !== primary) {
             this.primaryRepoRoot = primary;
             await this.openRepoAt(primary);
-        } else if (!this.repo) {
-            await this.openRepoAt(this.activeRepoRoot || primary);
+        } else if (!this.repo || (this.activeRepoRoot && !fs.existsSync(this.activeRepoRoot))) {
+            await this.openRepoAt(primary);
         }
         return this.repo;
     }
@@ -309,27 +316,33 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         this.mode = mode;
         if (mode === 'commit' && !this.selectedCommit && this.recentCommits.length > 0) {
             this.selectedCommit = this.recentCommits[0];
+            this.selectedCommitEnd = null;
         }
         await this.refresh();
     }
 
-    async setCommitScope(scope: CommitScope): Promise<void> {
-        this.commitScope = scope;
-        await this.globalState.update('bdv.commitScope', scope);
-        if (this.mode === 'commit') {
-            await this.refresh();
-        } else {
-            this.postState();
-        }
-    }
-
-    async selectCommit(hash: string): Promise<void> {
+    async selectCommit(hash: string, extendRange = false): Promise<void> {
         const found = this.recentCommits.find(c => c.hash === hash) ?? null;
         if (!found) {
             return;
         }
         this.mode = 'commit';
-        this.selectedCommit = found;
+        if (extendRange && this.selectedCommit) {
+            const idxAnchor = this.recentCommits.findIndex(c => c.hash === this.selectedCommit!.hash);
+            const idxClicked = this.recentCommits.findIndex(c => c.hash === found.hash);
+            if (idxAnchor !== -1 && idxClicked !== -1 && idxAnchor !== idxClicked) {
+                const newerIdx = Math.min(idxAnchor, idxClicked);
+                const olderIdx = Math.max(idxAnchor, idxClicked);
+                this.selectedCommit = this.recentCommits[newerIdx];
+                this.selectedCommitEnd = this.recentCommits[olderIdx];
+            } else {
+                this.selectedCommit = found;
+                this.selectedCommitEnd = null;
+            }
+        } else {
+            this.selectedCommit = found;
+            this.selectedCommitEnd = null;
+        }
         await this.refresh();
     }
 
@@ -364,27 +377,22 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     }
 
     private getDiffEndpoints(): { leftRef: string; rightRef: string | null } {
+        const headFallback = this.isUnbornHead ? this.emptyTreeId : 'HEAD';
         switch (this.mode) {
             case 'uncommitted':
-                return { leftRef: 'HEAD', rightRef: null };
+                return { leftRef: headFallback, rightRef: null };
             case 'unstaged':
                 return { leftRef: INDEX_REF, rightRef: null };
             case 'staged':
-                return { leftRef: 'HEAD', rightRef: INDEX_REF };
+                return { leftRef: headFallback, rightRef: INDEX_REF };
             case 'commit':
-                if (this.commitScope === 'since') {
-                    return {
-                        leftRef: this.selectedCommit?.hash || 'HEAD~1',
-                        rightRef: null,
-                    };
-                }
                 return {
-                    leftRef: this.selectedCommitParent || 'HEAD~1',
-                    rightRef: this.selectedCommit?.hash || 'HEAD',
+                    leftRef: this.selectedCommitParent || this.emptyTreeId,
+                    rightRef: this.selectedCommit?.hash || headFallback,
                 };
             case 'branch':
             default:
-                return { leftRef: this.mergeBase || this.baseRef || 'HEAD', rightRef: null };
+                return { leftRef: this.mergeBase || this.baseRef || headFallback, rightRef: null };
         }
     }
 
@@ -406,13 +414,17 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
 
         try {
             const [head, refs, recentCommits, worktrees] = await Promise.all([
-                repo.getHEAD(),
-                repo.getRefs(),
-                getRecentCommits(repo, 25),
+                repo.getHEAD().catch(() => ({ type: 0, name: undefined, commit: undefined })),
+                repo.getRefs().catch(() => []),
+                getRecentCommits(repo, 30).catch(() => [] as IRecentCommitInfo[]),
                 listWorktrees(repo).catch(() => [] as IWorktreeInfo[]),
             ]);
             this.worktrees = worktrees;
             this.recentCommits = recentCommits;
+            this.isUnbornHead = !head.commit;
+            if (!this.emptyTreeId) {
+                this.emptyTreeId = await getEmptyTreeId(repo);
+            }
 
             const headRef = head.name || head.commit || 'HEAD';
             const newBranch = head.name || (head.commit ? head.commit.slice(0, 7) : 'HEAD');
@@ -428,7 +440,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 }
             }
 
-            const autoBase = await getDefaultBranch(repo, head);
+            const autoBase = await getDefaultBranch(repo, head).catch(() => undefined);
             const baseOptions: BaseOption[] = [];
             const seenRefs = new Set<string>();
             const mainlineSet = new Set(MAINLINE_BRANCH_PRIORITY);
@@ -469,13 +481,15 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 }
             }
             if (!this.baseRef) {
-                this.baseRef = autoBase || mainlineRefs[0]?.name || 'HEAD';
-                this.baseLabel = this.baseRef;
+                this.baseRef = autoBase || mainlineRefs[0]?.name || (this.isUnbornHead ? this.emptyTreeId : 'HEAD');
+                this.baseLabel = autoBase || mainlineRefs[0]?.name || 'HEAD';
             }
 
             if (this.mode === 'branch') {
                 const strategy = this.getBranchDiffStrategy();
-                if (strategy === 'direct' || this.baseRef === head.name || this.baseRef === 'HEAD') {
+                if (this.isUnbornHead) {
+                    this.mergeBase = this.emptyTreeId;
+                } else if (strategy === 'direct' || this.baseRef === head.name || this.baseRef === 'HEAD') {
                     this.mergeBase = this.baseRef;
                 } else {
                     try {
@@ -487,15 +501,26 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             }
 
             if (this.mode === 'commit') {
-                if (!this.selectedCommit && recentCommits.length > 0) {
-                    this.selectedCommit = recentCommits[0];
+                if (recentCommits.length === 0) {
+                    this.selectedCommit = null;
+                    this.selectedCommitEnd = null;
+                    this.files = [];
+                    return;
                 }
-                if (this.selectedCommit) {
+                if (!this.selectedCommit || !recentCommits.some(c => c.hash === this.selectedCommit!.hash)) {
+                    this.selectedCommit = recentCommits[0];
+                    this.selectedCommitEnd = null;
+                }
+                if (this.selectedCommitEnd && !recentCommits.some(c => c.hash === this.selectedCommitEnd!.hash)) {
+                    this.selectedCommitEnd = null;
+                }
+                const olderCommit = this.selectedCommitEnd || this.selectedCommit;
+                if (olderCommit) {
                     try {
-                        const res = await repo.exec(['rev-parse', `${this.selectedCommit.hash}^`]);
+                        const res = await repo.exec(['rev-parse', `${olderCommit.hash}^`]);
                         this.selectedCommitParent = res.stdout.trim();
                     } catch {
-                        this.selectedCommitParent = await getEmptyTreeId(repo);
+                        this.selectedCommitParent = this.emptyTreeId || await getEmptyTreeId(repo);
                     }
                 }
             }
@@ -511,8 +536,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             this.files = this.files.filter(f => !f.isSubmodule);
         } catch (e: any) {
             this.log('Refresh failed', e);
-            const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
-            this.error = stderr || e?.message || String(e);
+            this.error = this.formatGitError(e);
             this.files = [];
         } finally {
             this.loading = false;
@@ -564,7 +588,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         if (!this.repo) {
             return;
         }
-        await this.repo.exec(['add', '--', dstAbsPath]);
+        await this.repo.exec(['add', '-A', '--', dstAbsPath]);
         await this.refresh();
     }
 
@@ -572,7 +596,11 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         if (!this.repo) {
             return;
         }
-        await this.repo.exec(['reset', 'HEAD', '--', dstAbsPath]);
+        try {
+            await this.repo.exec(['reset', 'HEAD', '--', dstAbsPath]);
+        } catch {
+            await this.repo.exec(['rm', '--cached', '--', dstAbsPath]);
+        }
         await this.refresh();
     }
 
@@ -595,9 +623,12 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             return;
         }
         if (file.status === 'U') {
-            await fs.promises.unlink(dstAbsPath);
+            await fs.promises.unlink(dstAbsPath).catch(() => undefined);
         } else if (file.status === 'A') {
             await rmFile(this.repo, dstAbsPath);
+        } else if (file.status === 'R') {
+            await this.repo.exec(['checkout', 'HEAD', '--', file.srcAbsPath]);
+            await rmFile(this.repo, dstAbsPath).catch(() => fs.promises.unlink(dstAbsPath).catch(() => undefined));
         } else if (this.mode === 'unstaged') {
             await this.repo.exec(['checkout', '--', dstAbsPath]);
         } else {
@@ -631,7 +662,9 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         const title = this.mode === 'branch'
             ? `Diff vs ${this.baseLabel || this.baseRef}`
             : this.mode === 'commit' && this.selectedCommit
-                ? `Commit ${this.selectedCommit.shortHash}`
+                ? (this.selectedCommitEnd
+                    ? `Commits ${this.selectedCommitEnd.shortHash}..${this.selectedCommit.shortHash}`
+                    : `Commit ${this.selectedCommit.shortHash}`)
                 : `Changes (${this.mode})`;
         await commands.executeCommand('vscode.changes', title, resources);
     }
@@ -689,16 +722,40 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             })
             .sort((a, b) => (a.isPrimary === b.isPrimary ? a.name.localeCompare(b.name) : (a.isPrimary ? -1 : 1)));
 
+        let selectedCommitCount = this.selectedCommit ? 1 : 0;
+        const selectedCommitHashes: string[] = [];
+        if (this.selectedCommit) {
+            const idxNew = this.recentCommits.findIndex(c => c.hash === this.selectedCommit!.hash);
+            const idxOld = this.selectedCommitEnd
+                ? this.recentCommits.findIndex(c => c.hash === this.selectedCommitEnd!.hash)
+                : idxNew;
+            if (idxNew !== -1 && idxOld !== -1) {
+                const start = Math.min(idxNew, idxOld);
+                const end = Math.max(idxNew, idxOld);
+                selectedCommitCount = end - start + 1;
+                for (let i = start; i <= end; i++) {
+                    selectedCommitHashes.push(this.recentCommits[i].hash);
+                }
+            } else {
+                selectedCommitHashes.push(this.selectedCommit.hash);
+                if (this.selectedCommitEnd) {
+                    selectedCommitHashes.push(this.selectedCommitEnd.hash);
+                }
+            }
+        }
+
         const payload: WebviewStatePayload = {
             i18n: getStrings(),
             hasRepo: !!this.repo,
             repoName: this.activeRepoRoot ? path.basename(this.activeRepoRoot) : '',
             currentBranch: this.currentBranch,
             mode: this.mode,
-            commitScope: this.commitScope,
             baseRef: this.baseRef,
             baseLabel: this.baseLabel || this.baseRef,
             selectedCommit: this.selectedCommit,
+            selectedCommitEnd: this.selectedCommitEnd,
+            selectedCommitCount,
+            selectedCommitHashes,
             viewMode: this.viewMode,
             sortOrder: this.sortOrder,
             totalInsertions,
@@ -953,6 +1010,13 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     line-height: 18px;
   }
   .menu-item:hover { background: var(--hover); }
+  .menu-item.in-range { background: var(--vscode-list-inactiveSelectionBackground, var(--hover)); }
+  .menu-hint {
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 8px 4px 8px;
+    opacity: 0.85;
+  }
   .menu-item-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
   .menu-item-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .menu-item-detail {
@@ -991,28 +1055,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     outline: none;
   }
   .search-box:focus { border-color: var(--accent); }
-  .seg-row {
-    display: flex;
-    gap: 4px;
-    padding: 2px 4px 5px 4px;
-  }
-  .seg-btn {
-    flex: 1;
-    padding: 3px 6px;
-    font-size: 11.5px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    text-align: center;
-  }
-  .seg-btn.active {
-    background: var(--hover);
-    color: var(--vscode-foreground);
-    border-color: var(--accent);
-    font-weight: 600;
-  }
 
   /* Native VS Code tree look: fixed 22px row height, zero hover jitter */
   .file-list { padding: 3px 0 18px 0; }
@@ -1375,33 +1417,37 @@ function render() {
 
   const sortLabel = state.sortOrder === 'changes' ? t.sortChanges : (state.sortOrder === 'status' ? t.sortStatus : t.sortPath);
 
-  // Context row: optional worktree pill (only if >1 worktree)
+  // Worktree toolbar button (only if >1 worktree)
   const activeWt = state.worktrees.find(w => w.active);
-  const wtPill = state.worktrees.length > 1 && activeWt
-    ? '<button class="pill wt-pill" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.path) + '">'
-      + '<span class="pill-text">' + esc(activeWt.name) + '</span><span class="chev">▾</span></button>'
+  const wtBtn = state.worktrees.length > 1 && activeWt
+    ? '<button class="icon-btn' + (!activeWt.isPrimary ? ' active' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></button>'
     : '';
 
   let contextRow = '';
   if (state.mode === 'branch') {
     contextRow = '<div class="base-row">'
-      + wtPill
       + '<span class="base-arrow">→</span>'
       + '<button class="pill base-pill" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
       + '<span class="pill-text">' + esc(state.baseLabel || state.baseRef) + '</span>'
       + '<span class="chev">▾</span>'
       + '</button></div>';
   } else if (state.mode === 'commit' && state.selectedCommit) {
-    const scopePrefix = state.commitScope === 'since' ? '→ ' : '';
+    const isRange = state.selectedCommitEnd && state.selectedCommitCount > 1;
+    const commitPillLabel = isRange
+      ? t.commitsRangeLabel
+          .replace('{n}', String(state.selectedCommitCount))
+          .replace('{from}', state.selectedCommitEnd.shortHash)
+          .replace('{to}', state.selectedCommit.shortHash)
+      : (state.selectedCommit.subject || state.selectedCommit.shortHash);
+    const commitPillTip = isRange
+      ? state.selectedCommitEnd.shortHash + '..' + state.selectedCommit.shortHash
+      : (state.selectedCommit.shortHash + ' · ' + state.selectedCommit.subject);
     contextRow = '<div class="base-row">'
-      + wtPill
-      + (scopePrefix ? '<span class="base-arrow">' + scopePrefix + '</span>' : '')
-      + '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(state.selectedCommit.subject) + '">'
-      + '<span class="pill-text">' + esc(state.selectedCommit.subject || state.selectedCommit.shortHash) + '</span>'
+      + '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(commitPillTip) + '">'
+      + '<span class="pill-text">' + esc(commitPillLabel) + '</span>'
       + '<span class="chev">▾</span>'
       + '</button></div>';
-  } else if (wtPill) {
-    contextRow = '<div class="base-row">' + wtPill + '</div>';
   }
 
   const filterBar = showFilter
@@ -1449,28 +1495,22 @@ function render() {
     dropdownHtml += '</div>';
   } else if (openMenu === 'commits') {
     const cq = commitQuery.trim().toLowerCase();
-    const filteredCommits = state.recentCommits
-      .map((c, idx) => ({ c, idx }))
-      .filter(({ c, idx }) => {
-        if (!cq) return true;
-        const rel = idx === 0 ? 'head' : 'head~' + idx;
-        return c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq) || rel.includes(cq);
-      });
+    const selectedSet = new Set(state.mode === 'commit' ? (state.selectedCommitHashes || []) : []);
+    const filteredCommits = state.recentCommits.filter(c => {
+      if (!cq) return true;
+      return c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq);
+    });
     dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
       + '<div class="menu-back" data-act="backToMode">‹ ' + esc(t.backToModes) + '</div>'
-      + '<div class="seg-row">'
-      + '<button class="seg-btn' + (state.commitScope === 'single' ? ' active' : '') + '" data-commit-scope="single" title="' + esc(t.commitScopeSingleTip) + '">' + esc(t.commitScopeSingle) + '</button>'
-      + '<button class="seg-btn' + (state.commitScope === 'since' ? ' active' : '') + '" data-commit-scope="since" title="' + esc(t.commitScopeSinceTip) + '">' + esc(t.commitScopeSince) + '</button>'
-      + '</div>'
-      + '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />';
+      + '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
+      + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>';
     if (filteredCommits.length === 0) {
       dropdownHtml += '<div class="empty" style="padding:12px">' + esc(t.noCommits) + '</div>';
     } else {
-      for (const { c, idx } of filteredCommits) {
-        const active = state.mode === 'commit' && state.selectedCommit && state.selectedCommit.hash === c.hash;
-        const posTag = idx === 0 ? 'HEAD' : 'HEAD~' + idx;
-        dropdownHtml += '<div class="menu-item" data-commit="' + esc(c.hash) + '" title="' + esc(posTag + ' · ' + c.shortHash + ' · ' + c.subject) + '">'
-          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(posTag + ' · ' + (c.subject || c.shortHash)) + '</span></span>'
+      for (const c of filteredCommits) {
+        const active = selectedSet.has(c.hash);
+        dropdownHtml += '<div class="menu-item' + (active ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
           + '<span class="menu-item-detail">' + (active ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
           + '</div>';
       }
@@ -1558,6 +1598,7 @@ function render() {
     + '      ' + totalStats
     + '    </div>'
     + '    <div class="row-actions">'
+    + '      ' + wtBtn
     + '      <button class="icon-btn" data-act="openAllChanges" title="' + esc(t.openAllDiffTip) + '">'
     + '        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="6" y1="9" x2="9" y2="9"/><line x1="15" y1="9" x2="18" y2="9"/><line x1="15" y1="13" x2="18" y2="13"/></svg>'
     + '      </button>'
@@ -1624,17 +1665,15 @@ document.getElementById('app').addEventListener('click', e => {
     return;
   }
 
-  const scopeEl = e.target.closest('[data-commit-scope]');
-  if (scopeEl) {
-    vscode.postMessage({ type: 'setCommitScope', scope: scopeEl.getAttribute('data-commit-scope') });
-    return;
-  }
-
   const commitEl = e.target.closest('[data-commit]');
   if (commitEl) {
     openMenu = null;
     commitQuery = '';
-    vscode.postMessage({ type: 'selectCommit', hash: commitEl.getAttribute('data-commit') });
+    vscode.postMessage({
+      type: 'selectCommit',
+      hash: commitEl.getAttribute('data-commit'),
+      extendRange: Boolean(e.shiftKey),
+    });
     render();
     return;
   }
@@ -1716,6 +1755,26 @@ document.getElementById('app').addEventListener('keydown', e => {
     showFilter = false;
     fileFilter = '';
     render();
+  }
+});
+
+// Auto-dismiss popups/menus when focus leaves the sidebar or Escape is pressed
+function dismissOverlays() {
+  if (openMenu || ctxMenu) {
+    openMenu = null;
+    ctxMenu = null;
+    commitQuery = '';
+    baseQuery = '';
+    render();
+  }
+}
+window.addEventListener('blur', dismissOverlays);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) dismissOverlays();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && (openMenu || ctxMenu)) {
+    dismissOverlays();
   }
 });
 

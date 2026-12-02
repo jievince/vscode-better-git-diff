@@ -52,12 +52,14 @@ export async function listWorktrees(repo: Repository): Promise<IWorktreeInfo[]> 
     let currentPath: string | undefined;
     let currentHead: string | undefined;
     let currentBranch: string | undefined;
+    let isPrunable = false;
 
     const flush = () => {
-        if (currentPath && currentHead) {
+        if (currentPath && currentHead && !isPrunable) {
             worktrees.push({ path: normalizePath(currentPath), head: currentHead, branch: currentBranch });
         }
         currentPath = currentHead = currentBranch = undefined;
+        isPrunable = false;
     };
 
     for (const line of result.stdout.split('\n')) {
@@ -68,10 +70,22 @@ export async function listWorktrees(repo: Repository): Promise<IWorktreeInfo[]> 
             currentHead = line.slice('HEAD '.length);
         } else if (line.startsWith('branch refs/heads/')) {
             currentBranch = line.slice('branch refs/heads/'.length);
+        } else if (line === 'prunable' || line.startsWith('prunable ')) {
+            isPrunable = true;
         }
     }
     flush(); // flush the last entry
-    return worktrees;
+
+    const existing: IWorktreeInfo[] = [];
+    for (const wt of worktrees) {
+        try {
+            await fs.access(wt.path);
+            existing.push(wt);
+        } catch {
+            // skip missing worktree directories
+        }
+    }
+    return existing;
 }
 
 export async function getAbsGitDir(repo: Repository): Promise<string> {
