@@ -1,8 +1,16 @@
-import { env } from 'vscode';
+import { env, workspace } from 'vscode';
+import { NAMESPACE } from './constants';
 
 export type Locale = 'zh' | 'en';
 
 export function getLocale(): Locale {
+    const setting = workspace.getConfiguration(NAMESPACE).get<string>('language', 'auto');
+    if (setting === 'zh') {
+        return 'zh';
+    }
+    if (setting === 'en') {
+        return 'en';
+    }
     return env.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 
@@ -19,19 +27,19 @@ export interface I18nStrings {
     noChanges: string;
     noMatchFilter: string;
     searchBasePlaceholder: string;
+    searchCommitPlaceholder: string;
     filterFilesPlaceholder: string;
     sectionBranches: string;
-    sectionCommitsSince: string;
     sectionWorktrees: string;
     backToModes: string;
     noCommits: string;
     useCustomBase: string;
     defaultBadge: string;
     currentBadge: string;
-    diffModeMergeBase: string;
-    diffModeDirect: string;
-    diffModeMergeBaseTip: string;
-    diffModeDirectTip: string;
+    commitScopeSingle: string;
+    commitScopeSince: string;
+    commitScopeSingleTip: string;
+    commitScopeSinceTip: string;
     openAllDiffTip: string;
     viewTreeTip: string;
     viewListTip: string;
@@ -73,20 +81,20 @@ const ZH: I18nStrings = {
     noRepo: '当前工作区未检测到 Git 仓库',
     noChanges: '当前范围没有文件改动',
     noMatchFilter: '没有匹配过滤条件的文件',
-    searchBasePlaceholder: '搜索分支 / commit，回车可输入任意 ref...',
+    searchBasePlaceholder: '搜索分支，回车可输入任意 ref...',
+    searchCommitPlaceholder: '搜索提交...',
     filterFilesPlaceholder: '按文件名或路径过滤...',
     sectionBranches: '分支',
-    sectionCommitsSince: '提交（从此至今）',
     sectionWorktrees: 'Worktrees',
-    backToModes: '已提交（选择单个 commit）',
+    backToModes: '已提交',
     noCommits: '暂无提交记录',
     useCustomBase: '使用 "{ref}" 作为基线',
     defaultBadge: '默认',
     currentBadge: '当前',
-    diffModeMergeBase: '分叉点',
-    diffModeDirect: '直接对比',
-    diffModeMergeBaseTip: 'merge-base 三点 diff（推荐，仅看本分支改动）',
-    diffModeDirectTip: 'direct 两点 diff（直接对比基准分支最新快照）',
+    commitScopeSingle: '仅此提交',
+    commitScopeSince: '从此至今',
+    commitScopeSingleTip: '仅查看该单个 commit 的改动 (C~1 → C)',
+    commitScopeSinceTip: '以该 commit 为基线，查看至今的所有改动 (C → 当前)',
     openAllDiffTip: '一页查看全部改动 (PR Multi-File Diff)',
     viewTreeTip: '切换为目录树',
     viewListTip: '切换为平铺列表',
@@ -128,20 +136,20 @@ const EN: I18nStrings = {
     noRepo: 'No Git repository found in workspace',
     noChanges: 'No changes in this scope',
     noMatchFilter: 'No files match the filter',
-    searchBasePlaceholder: 'Search branch or commit, Enter for custom ref...',
+    searchBasePlaceholder: 'Search branch, Enter for custom ref...',
+    searchCommitPlaceholder: 'Search commits...',
     filterFilesPlaceholder: 'Filter by filename or path...',
     sectionBranches: 'Branches',
-    sectionCommitsSince: 'Commits (since commit)',
     sectionWorktrees: 'Worktrees',
-    backToModes: 'Committed (single commit)',
+    backToModes: 'Committed',
     noCommits: 'No commits found',
     useCustomBase: 'Use "{ref}" as baseline',
     defaultBadge: 'default',
     currentBadge: 'current',
-    diffModeMergeBase: 'Merge Base',
-    diffModeDirect: 'Direct',
-    diffModeMergeBaseTip: '3-dot merge-base diff (PR style, this branch only)',
-    diffModeDirectTip: '2-dot direct diff against latest base tip',
+    commitScopeSingle: 'Single',
+    commitScopeSince: 'Since',
+    commitScopeSingleTip: 'Only this commit (C~1 → C)',
+    commitScopeSinceTip: 'From this commit to working tree (C → now)',
     openAllDiffTip: 'Open All Changes (PR Multi-File Diff)',
     viewTreeTip: 'Switch to Tree View',
     viewListTip: 'Switch to List View',

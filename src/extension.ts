@@ -39,7 +39,7 @@ export async function activate(context: ExtensionContext) {
         git.onOutput.addListener('log', onOutput);
         disposables.push(toDisposable(() => git.onOutput.removeListener('log', onOutput)));
 
-        diffProvider = new DiffWebviewProvider(git, gitApi, outputChannel, context.globalState, reviewManager);
+        diffProvider = new DiffWebviewProvider(git, gitApi, outputChannel, context.globalState, reviewManager, context.extensionPath);
         disposables.push(
             diffProvider,
             window.registerWebviewViewProvider(NAMESPACE + '.panel', diffProvider, {
