@@ -2,7 +2,7 @@
     "name": "better-git-diff",
     "displayName": "Better Git Diff",
     "description": "Compare current Git branch changes against a base branch or recent commit in a clean diff tree.",
-    "version": "0.1.7",
+    "version": "0.1.8",
     "author": {
         "name": "jievince (forked from Maik Riechert)"
     },

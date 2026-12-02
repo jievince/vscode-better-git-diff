@@ -106,6 +106,12 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     private worktrees: IWorktreeInfo[] = [];
     private loading = false;
     private error: string | null = null;
+    private metaCacheKey = '';
+    private cachedAutoBase: string | undefined;
+    private cachedNamedRefNames = new Set<string>();
+    private isRefreshing = false;
+    private pendingRefresh = false;
+    private pendingForceMeta = false;
 
     private readonly disposables: Disposable[] = [];
     private repoWatcher: Disposable | undefined;
@@ -133,9 +139,12 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             }),
             window.onDidChangeActiveTextEditor(editor => {
                 const fsPath = editor?.document?.uri?.fsPath;
-                if (fsPath && fsPath !== this.activeFilePath) {
-                    this.activeFilePath = normalizePath(fsPath);
-                    this.postState();
+                if (fsPath) {
+                    const norm = normalizePath(fsPath);
+                    if (norm !== this.activeFilePath) {
+                        this.activeFilePath = norm;
+                        this.postActiveFile();
+                    }
                 }
             }),
             workspace.onDidSaveTextDocument(() => this.scheduleRefresh()),
@@ -165,14 +174,19 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             try {
                 switch (msg.type) {
                     case 'ready':
+                        await this.refresh(true);
+                        break;
                     case 'refresh':
-                        await this.refresh();
+                        await this.refresh(true);
                         break;
                     case 'setMode':
                         await this.setMode(msg.mode as DiffMode);
                         break;
                     case 'selectCommit':
                         await this.selectCommit(msg.hash as string, Boolean(msg.extendRange));
+                        break;
+                    case 'selectCommitRange':
+                        await this.selectCommitRange(msg.newerHash as string, msg.olderHash as string);
                         break;
                     case 'setBase':
                         await this.setBase(msg.ref as string, msg.label as string | undefined);
@@ -280,6 +294,9 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         this.selectedCommitParent = '';
         this.isUnbornHead = false;
         this.emptyTreeId = '';
+        this.metaCacheKey = '';
+        this.cachedAutoBase = undefined;
+        this.cachedNamedRefNames.clear();
 
         this.repoWatcher?.dispose();
         const gitApiRepo = this.gitApi.getRepository(Uri.file(norm));
@@ -346,6 +363,25 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         await this.refresh();
     }
 
+    async selectCommitRange(newerHash: string, olderHash: string): Promise<void> {
+        const newer = this.recentCommits.find(c => c.hash === newerHash) ?? null;
+        const older = this.recentCommits.find(c => c.hash === olderHash) ?? null;
+        if (!newer) {
+            return;
+        }
+        this.mode = 'commit';
+        if (!older || newer.hash === older.hash) {
+            this.selectedCommit = newer;
+            this.selectedCommitEnd = null;
+        } else {
+            const idxA = this.recentCommits.findIndex(c => c.hash === newer.hash);
+            const idxB = this.recentCommits.findIndex(c => c.hash === older.hash);
+            this.selectedCommit = this.recentCommits[Math.min(idxA, idxB)];
+            this.selectedCommitEnd = this.recentCommits[Math.max(idxA, idxB)];
+        }
+        await this.refresh();
+    }
+
     async setBase(ref: string, label?: string): Promise<void> {
         const trimmed = ref.trim();
         if (!trimmed) {
@@ -354,6 +390,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         this.mode = 'branch';
         this.baseRef = trimmed;
         this.baseLabel = label || trimmed;
+        this.mergeBase = '';
         if (this.activeRepoRoot && this.currentBranch) {
             await this.globalState.update(this.getStoredBaseKey(), {
                 ref: this.baseRef,
@@ -396,7 +433,27 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         }
     }
 
-    async refresh(): Promise<void> {
+    async refresh(forceMeta = false): Promise<void> {
+        if (this.isRefreshing) {
+            this.pendingRefresh = true;
+            this.pendingForceMeta = this.pendingForceMeta || forceMeta;
+            return;
+        }
+        this.isRefreshing = true;
+        try {
+            await this.runRefresh(forceMeta);
+        } finally {
+            this.isRefreshing = false;
+            if (this.pendingRefresh) {
+                const nextForce = this.pendingForceMeta;
+                this.pendingRefresh = false;
+                this.pendingForceMeta = false;
+                void this.refresh(nextForce);
+            }
+        }
+    }
+
+    private async runRefresh(forceMeta: boolean): Promise<void> {
         const repo = await this.ensureRepository();
         if (!repo) {
             this.files = [];
@@ -408,26 +465,24 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             return;
         }
 
-        this.loading = true;
         this.error = null;
-        this.postState();
+        if (this.files.length === 0) {
+            this.loading = true;
+            this.postState();
+        }
 
         try {
-            const [head, refs, recentCommits, worktrees] = await Promise.all([
-                repo.getHEAD().catch(() => ({ type: 0, name: undefined, commit: undefined })),
-                repo.getRefs().catch(() => []),
-                getRecentCommits(repo, 30).catch(() => [] as IRecentCommitInfo[]),
-                listWorktrees(repo).catch(() => [] as IWorktreeInfo[]),
-            ]);
-            this.worktrees = worktrees;
-            this.recentCommits = recentCommits;
+            const head = await repo.getHEAD().catch(() => ({ type: 0, name: undefined, commit: undefined }));
             this.isUnbornHead = !head.commit;
-            if (!this.emptyTreeId) {
+            if (this.isUnbornHead && !this.emptyTreeId) {
                 this.emptyTreeId = await getEmptyTreeId(repo);
             }
 
             const headRef = head.name || head.commit || 'HEAD';
             const newBranch = head.name || (head.commit ? head.commit.slice(0, 7) : 'HEAD');
+            const nextMetaKey = `${this.activeRepoRoot}|${head.name || ''}|${head.commit || ''}`;
+            const needMeta = forceMeta || nextMetaKey !== this.metaCacheKey;
+
             if (newBranch !== this.currentBranch) {
                 this.currentBranch = newBranch;
                 const stored = this.globalState.get<{ ref: string; label: string }>(this.getStoredBaseKey());
@@ -440,49 +495,61 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 }
             }
 
-            const autoBase = await getDefaultBranch(repo, head).catch(() => undefined);
-            const baseOptions: BaseOption[] = [];
-            const seenRefs = new Set<string>();
-            const mainlineSet = new Set(MAINLINE_BRANCH_PRIORITY);
-            const namedRefs = refs.filter(r => r.name);
-            const s = getStrings();
+            if (needMeta) {
+                const [refs, recentCommits, worktrees] = await Promise.all([
+                    repo.getRefs().catch(() => []),
+                    getRecentCommits(repo, 30).catch(() => [] as IRecentCommitInfo[]),
+                    listWorktrees(repo).catch(() => [] as IWorktreeInfo[]),
+                ]);
+                this.worktrees = worktrees;
+                this.recentCommits = recentCommits;
 
-            if (autoBase) {
-                seenRefs.add(autoBase);
-                baseOptions.push({
-                    ref: autoBase,
-                    label: autoBase,
-                    detail: s.defaultBadge,
-                    isAuto: true,
-                });
-            }
-            const mainlineRefs = namedRefs
-                .filter(r => r.name && mainlineSet.has(r.name) && !seenRefs.has(r.name))
-                .sort((a, b) => MAINLINE_BRANCH_PRIORITY.indexOf(a.name!) - MAINLINE_BRANCH_PRIORITY.indexOf(b.name!));
-            for (const r of mainlineRefs) {
-                seenRefs.add(r.name!);
-                baseOptions.push({
-                    ref: r.name!,
-                    label: r.name!,
-                    detail: (r.commit || '').slice(0, 7),
-                });
-            }
-            this.baseOptions = baseOptions;
+                const autoBase = await getDefaultBranch(repo, head, refs).catch(() => undefined);
+                this.cachedAutoBase = autoBase;
 
-            if (this.baseRef) {
-                const exists = namedRefs.some(r => r.name === this.baseRef);
-                if (!exists) {
-                    try {
-                        await repo.exec(['rev-parse', '--verify', `${this.baseRef}^{commit}`]);
-                    } catch {
-                        this.baseRef = '';
-                        this.baseLabel = '';
-                    }
+                const baseOptions: BaseOption[] = [];
+                const seenRefs = new Set<string>();
+                const mainlineSet = new Set(MAINLINE_BRANCH_PRIORITY);
+                const namedRefs = refs.filter(r => r.name);
+                this.cachedNamedRefNames = new Set(namedRefs.map(r => r.name!));
+                const s = getStrings();
+
+                if (autoBase) {
+                    seenRefs.add(autoBase);
+                    baseOptions.push({
+                        ref: autoBase,
+                        label: autoBase,
+                        detail: s.defaultBadge,
+                        isAuto: true,
+                    });
+                }
+                const mainlineRefs = namedRefs
+                    .filter(r => r.name && mainlineSet.has(r.name) && !seenRefs.has(r.name))
+                    .sort((a, b) => MAINLINE_BRANCH_PRIORITY.indexOf(a.name!) - MAINLINE_BRANCH_PRIORITY.indexOf(b.name!));
+                for (const r of mainlineRefs) {
+                    seenRefs.add(r.name!);
+                    baseOptions.push({
+                        ref: r.name!,
+                        label: r.name!,
+                        detail: (r.commit || '').slice(0, 7),
+                    });
+                }
+                this.baseOptions = baseOptions;
+                this.metaCacheKey = nextMetaKey;
+            }
+
+            if (this.baseRef && !this.cachedNamedRefNames.has(this.baseRef)) {
+                try {
+                    await repo.exec(['rev-parse', '--verify', `${this.baseRef}^{commit}`]);
+                } catch {
+                    this.baseRef = '';
+                    this.baseLabel = '';
                 }
             }
             if (!this.baseRef) {
-                this.baseRef = autoBase || mainlineRefs[0]?.name || (this.isUnbornHead ? this.emptyTreeId : 'HEAD');
-                this.baseLabel = autoBase || mainlineRefs[0]?.name || 'HEAD';
+                const fallbackBase = this.cachedAutoBase || this.baseOptions[0]?.ref;
+                this.baseRef = fallbackBase || (this.isUnbornHead ? this.emptyTreeId : 'HEAD');
+                this.baseLabel = fallbackBase || 'HEAD';
             }
 
             if (this.mode === 'branch') {
@@ -491,7 +558,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                     this.mergeBase = this.emptyTreeId;
                 } else if (strategy === 'direct' || this.baseRef === head.name || this.baseRef === 'HEAD') {
                     this.mergeBase = this.baseRef;
-                } else {
+                } else if (needMeta || !this.mergeBase) {
                     try {
                         this.mergeBase = (await repo.getMergeBase(headRef, this.baseRef)) || this.baseRef;
                     } catch {
@@ -501,17 +568,17 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             }
 
             if (this.mode === 'commit') {
-                if (recentCommits.length === 0) {
+                if (this.recentCommits.length === 0) {
                     this.selectedCommit = null;
                     this.selectedCommitEnd = null;
                     this.files = [];
                     return;
                 }
-                if (!this.selectedCommit || !recentCommits.some(c => c.hash === this.selectedCommit!.hash)) {
-                    this.selectedCommit = recentCommits[0];
+                if (!this.selectedCommit || !this.recentCommits.some(c => c.hash === this.selectedCommit!.hash)) {
+                    this.selectedCommit = this.recentCommits[0];
                     this.selectedCommitEnd = null;
                 }
-                if (this.selectedCommitEnd && !recentCommits.some(c => c.hash === this.selectedCommitEnd!.hash)) {
+                if (this.selectedCommitEnd && !this.recentCommits.some(c => c.hash === this.selectedCommitEnd!.hash)) {
                     this.selectedCommitEnd = null;
                 }
                 const olderCommit = this.selectedCommitEnd || this.selectedCommit;
@@ -544,13 +611,20 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         }
     }
 
+    private postActiveFile(): void {
+        if (!this.view) {
+            return;
+        }
+        void this.view.webview.postMessage({ type: 'activeFile', path: this.activeFilePath });
+    }
+
     private async openFileDiff(dstAbsPath: string): Promise<void> {
         const file = this.files.find(f => f.dstAbsPath === dstAbsPath);
         if (!file) {
             return;
         }
         this.activeFilePath = normalizePath(file.dstAbsPath);
-        this.postState();
+        this.postActiveFile();
         const { leftRef, rightRef } = this.getDiffEndpoints();
         const right = rightRef === null
             ? Uri.file(file.dstAbsPath)
@@ -988,7 +1062,61 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     max-height: 75vh;
     overflow-y: auto;
   }
-  .dropdown.lower { top: 64px; }
+  .dropdown.mode-menu { left: 8px; right: auto; width: 122px; }
+  .dropdown.side-submenu { left: 134px; right: 8px; z-index: 55; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+  .dropdown.commits-menu { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+  .commits-head { padding: 6px 6px 2px 6px; flex-shrink: 0; }
+  .commits-scroll { overflow-y: auto; padding: 0 4px 4px 4px; flex: 1; min-height: 0; }
+  .commit-cb {
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    border: 1.5px solid var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    font-size: 10px;
+    line-height: 1;
+    color: transparent;
+    transition: background 0.08s, border-color 0.08s;
+  }
+  .commit-cb:hover { border-color: var(--accent); }
+  .commit-cb.checked {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .range-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--border);
+    background: var(--menu-bg);
+    flex-shrink: 0;
+  }
+  .range-count { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .range-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .range-btn {
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--vscode-foreground);
+    cursor: pointer;
+  }
+  .range-btn:hover { background: var(--hover); }
+  .range-btn.primary {
+    background: var(--green);
+    border-color: var(--green);
+    color: #ffffff;
+  }
+  .range-btn.primary:hover { filter: brightness(1.06); }
   .menu-item {
     display: flex;
     align-items: center;
@@ -1002,13 +1130,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   }
   .menu-item:hover { background: var(--hover); }
   .menu-item.in-range { background: var(--vscode-list-inactiveSelectionBackground, var(--hover)); }
-  .submenu-panel {
-    margin: 2px 4px 4px 10px;
-    padding: 4px 0 2px 6px;
-    border-left: 2px solid var(--border);
-    max-height: 260px;
-    overflow-y: auto;
-  }
   .menu-hint {
     font-size: 11px;
     color: var(--muted);
@@ -1195,7 +1316,11 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
 </style>
 </head>
 <body>
-  <div id="app"></div>
+  <div id="app">
+    <div id="toolbar"></div>
+    <div id="overlays"></div>
+    <div id="body"></div>
+  </div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 
@@ -1203,6 +1328,8 @@ let state = null;
 let openMenu = null; // null | 'mode' | 'commits' | 'base' | 'worktree'
 let commitsSubmenuOpen = false;
 let submenuTimer = null;
+let rangeAnchorIdx = null; // hotel check-in index in state.recentCommits
+let rangeEndIdx = null;    // hotel check-out index in state.recentCommits
 let dropdownTop = 38;
 let ctxMenu = null; // null | { x, y, path, status }
 let copiedJustNow = false;
@@ -1397,18 +1524,24 @@ function renderTreeNodes(node, depth) {
   return html;
 }
 
-function render() {
-  const app = document.getElementById('app');
-  if (!state) {
-    app.innerHTML = '<div class="empty">...</div>';
+function resetRangeDraft() {
+  rangeAnchorIdx = null;
+  rangeEndIdx = null;
+}
+
+function getDraftRangeBounds() {
+  if (rangeAnchorIdx === null) return null;
+  const end = rangeEndIdx === null ? rangeAnchorIdx : rangeEndIdx;
+  return { start: Math.min(rangeAnchorIdx, end), end: Math.max(rangeAnchorIdx, end) };
+}
+
+function renderToolbar() {
+  const el = document.getElementById('toolbar');
+  if (!state || !state.hasRepo) {
+    el.innerHTML = '';
     return;
   }
   const t = state.i18n;
-  if (!state.hasRepo) {
-    app.innerHTML = '<div class="empty">' + esc(t.noRepo) + '</div>';
-    return;
-  }
-
   const modeLabel = t.modes[state.mode] || t.modes.branch;
   const totalStats = '<span class="stats">'
     + (state.totalInsertions > 0 ? '<span class="ins">+' + fmtNum(state.totalInsertions) + '</span>' : '')
@@ -1417,7 +1550,6 @@ function render() {
 
   const sortLabel = state.sortOrder === 'changes' ? t.sortChanges : (state.sortOrder === 'status' ? t.sortStatus : t.sortPath);
 
-  // Worktree toolbar button (only if >1 worktree)
   const activeWt = state.worktrees.find(w => w.active);
   const wtBtn = state.worktrees.length > 1 && activeWt
     ? '<button class="icon-btn' + (!activeWt.isPrimary ? ' active' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
@@ -1466,135 +1598,7 @@ function render() {
       + '</div>'
     : '';
 
-  const metaStrip = '';
-
-  // Helper for rendering commit list (used in both hover-expanded submenu and direct commits dropdown)
-  function renderCommitsListHtml() {
-    const cq = commitQuery.trim().toLowerCase();
-    const selectedSet = new Set(state.mode === 'commit' ? (state.selectedCommitHashes || []) : []);
-    const filteredCommits = state.recentCommits.filter(c => {
-      if (!cq) return true;
-      return c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq);
-    });
-    let html = '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
-      + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>';
-    if (filteredCommits.length === 0) {
-      html += '<div class="empty" style="padding:10px">' + esc(t.noCommits) + '</div>';
-    } else {
-      for (const c of filteredCommits) {
-        const active = selectedSet.has(c.hash);
-        html += '<div class="menu-item' + (active ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
-          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
-          + '<span class="menu-item-detail">' + (active ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
-          + '</div>';
-      }
-    }
-    return html;
-  }
-
-  // Dropdowns (anchored dynamically right below clicked pill)
-  const dropStyle = 'style="top:' + dropdownTop + 'px"';
-  let dropdownHtml = '';
-  if (openMenu === 'mode') {
-    const items = [
-      { id: 'uncommitted', label: t.modes.uncommitted },
-      { id: 'unstaged', label: t.modes.unstaged },
-      { id: 'staged', label: t.modes.staged },
-      { id: 'commit', label: t.modes.commit, submenu: true },
-      { id: 'branch', label: t.modes.branch },
-    ];
-    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>';
-    for (const it of items) {
-      const active = state.mode === it.id;
-      dropdownHtml += '<div class="menu-item" data-mode="' + it.id + '">'
-        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(it.label) + '</span></span>'
-        + (it.submenu
-            ? '<span class="menu-item-detail">' + (active ? '✓ ' : '') + (commitsSubmenuOpen ? '▾' : '›') + '</span>'
-            : (active ? '<span class="menu-check">✓</span>' : ''))
-        + '</div>';
-      if (it.submenu && commitsSubmenuOpen) {
-        dropdownHtml += '<div class="submenu-panel" data-submenu="commits">' + renderCommitsListHtml() + '</div>';
-      }
-    }
-    dropdownHtml += '</div>';
-  } else if (openMenu === 'commits') {
-    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
-      + renderCommitsListHtml()
-      + '</div>';
-  } else if (openMenu === 'base') {
-    const q = baseQuery.trim().toLowerCase();
-    const branches = state.baseOptions.filter(o => !q || o.label.toLowerCase().includes(q) || o.ref.toLowerCase().includes(q));
-
-    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
-      + '<input class="search-box" id="base-search" type="text" placeholder="' + esc(t.searchBasePlaceholder) + '" value="' + esc(baseQuery) + '" />';
-
-    if (branches.length > 0) {
-      dropdownHtml += '<div class="menu-section">' + esc(t.sectionBranches) + '</div>';
-      for (const b of branches) {
-        const active = state.baseRef === b.ref;
-        dropdownHtml += '<div class="menu-item" data-base-ref="' + esc(b.ref) + '" data-base-label="' + esc(b.label) + '">'
-          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(b.label) + '</span></span>'
-          + (active ? '<span class="menu-check">✓</span>' : '<span class="menu-item-detail">' + esc(b.detail) + '</span>')
-          + '</div>';
-      }
-    }
-    if (q && branches.length === 0) {
-      const custom = baseQuery.trim();
-      dropdownHtml += '<div class="menu-item" data-base-ref="' + esc(custom) + '" data-base-label="' + esc(custom) + '">'
-        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(t.useCustomBase.replace('{ref}', custom)) + '</span></span>'
-        + '</div>';
-    }
-    dropdownHtml += '</div>';
-  } else if (openMenu === 'worktree') {
-    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
-      + '<div class="menu-section">' + esc(t.sectionWorktrees) + '</div>';
-    for (const wt of state.worktrees) {
-      const showBranch = wt.branch && wt.branch !== wt.name;
-      const subText = showBranch ? wt.branch + ' · ' + wt.shortPath : wt.shortPath;
-      dropdownHtml += '<div class="menu-item" data-wt-path="' + esc(wt.path) + '" title="' + esc(wt.path) + '">'
-        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(wt.name) + '</span>'
-        + (wt.isPrimary ? '<span class="wt-badge">' + esc(t.worktreeWorkspaceBadge) + '</span>' : '')
-        + '<span class="wt-path">' + esc(subText) + '</span>'
-        + '</span>'
-        + (wt.active ? '<span class="menu-check">✓</span>' : '')
-        + '</div>';
-    }
-    dropdownHtml += '</div>';
-  }
-
-  const displayFiles = getFilteredSortedFiles();
-  let bodyHtml = '';
-  if (state.error) {
-    bodyHtml = '<div class="error-box">' + esc(state.error) + '</div>';
-  } else if (state.files.length === 0) {
-    bodyHtml = '<div class="empty">' + esc(state.loading ? t.loading : t.noChanges) + '</div>';
-  } else if (displayFiles.length === 0) {
-    bodyHtml = '<div class="empty">' + esc(t.noMatchFilter) + '</div>';
-  } else if (state.viewMode === 'tree') {
-    const tree = buildTree(displayFiles);
-    bodyHtml = '<div class="file-list">' + renderTreeNodes(tree, 0) + '</div>';
-  } else {
-    bodyHtml = '<div class="file-list">' + displayFiles.map(f => renderFileRow(f, 0, true)).join('') + '</div>';
-  }
-
-  let ctxHtml = '';
-  if (ctxMenu) {
-    const left = Math.min(ctxMenu.x, Math.max(8, window.innerWidth - 160));
-    const top = Math.min(ctxMenu.y, Math.max(8, window.innerHeight - 150));
-    ctxHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div>'
-      + '<div class="ctx-menu" style="left:' + left + 'px;top:' + top + 'px">'
-      + '<div class="menu-item" data-act="openDiff" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openDiffLabel) + '</span></div>'
-      + (ctxMenu.status !== 'D'
-          ? '<div class="menu-item" data-act="openFile" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openFileTip) + '</span></div>'
-          : '')
-      + '<div class="menu-sep"></div>'
-      + '<div class="menu-item" data-act="copyAbsPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyAbsPathLabel) + '</span></div>'
-      + '<div class="menu-item" data-act="copyRelPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyPathTip) + '</span></div>'
-      + '</div>';
-  }
-
-  app.innerHTML = ''
-    + '<div class="toolbar">'
+  el.innerHTML = '<div class="toolbar">'
     + '  <div class="row">'
     + '    <div class="row-left">'
     + '      <button class="pill mode-pill" data-act="openModeMenu">'
@@ -1623,39 +1627,307 @@ function render() {
     + '  </div>'
     + '  ' + filterBar
     + '  ' + reviewBar
-    + '  ' + metaStrip
+    + '</div>';
+}
+
+function renderCommitsPanelContent() {
+  const t = state.i18n;
+  const cq = commitQuery.trim().toLowerCase();
+  const activeSet = new Set(state.mode === 'commit' ? (state.selectedCommitHashes || []) : []);
+  const draftBounds = getDraftRangeBounds();
+
+  const indexedCommits = state.recentCommits.map((c, idx) => ({ c, idx }));
+  const filteredCommits = cq
+    ? indexedCommits.filter(({ c }) => c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq))
+    : indexedCommits;
+
+  let html = '<div class="commits-head">'
+    + '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
+    + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>'
     + '</div>'
-    + dropdownHtml
-    + ctxHtml
-    + bodyHtml;
+    + '<div class="commits-scroll">';
+
+  if (filteredCommits.length === 0) {
+    html += '<div class="empty" style="padding:12px">' + esc(t.noCommits) + '</div>';
+  } else {
+    for (const { c, idx } of filteredCommits) {
+      const checked = draftBounds
+        ? (idx >= draftBounds.start && idx <= draftBounds.end)
+        : (activeSet.size > 1 && activeSet.has(c.hash));
+      const highlighted = draftBounds ? checked : activeSet.has(c.hash);
+      html += '<div class="menu-item' + (highlighted ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
+        + '<span class="commit-cb' + (checked ? ' checked' : '') + '" data-commit-check="' + idx + '">' + (checked ? '✓' : '') + '</span>'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
+        + '<span class="menu-item-detail">' + (!draftBounds && activeSet.has(c.hash) && activeSet.size === 1 ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
+        + '</div>';
+    }
+  }
+  html += '</div>';
+
+  if (draftBounds) {
+    const count = draftBounds.end - draftBounds.start + 1;
+    html += '<div class="range-footer">'
+      + '<span class="range-count">' + esc(t.rangeSelectedLabel.replace('{n}', String(count))) + '</span>'
+      + '<div class="range-actions">'
+      + '<button class="range-btn" data-act="cancelRange">' + esc(t.cancelLabel) + '</button>'
+      + '<button class="range-btn primary" data-act="applyRange">' + esc(t.applyLabel) + '</button>'
+      + '</div></div>';
+  }
+  return html;
+}
+
+function renderOverlays() {
+  const el = document.getElementById('overlays');
+  if (!state || !state.hasRepo) {
+    el.innerHTML = '';
+    return;
+  }
+  const t = state.i18n;
+  const dropStyle = 'style="top:' + dropdownTop + 'px"';
+  let html = '';
+
+  if (openMenu === 'mode') {
+    const items = [
+      { id: 'uncommitted', label: t.modes.uncommitted },
+      { id: 'unstaged', label: t.modes.unstaged },
+      { id: 'staged', label: t.modes.staged },
+      { id: 'commit', label: t.modes.commit, submenu: true },
+      { id: 'branch', label: t.modes.branch },
+    ];
+    const modeW = window.innerWidth < 260 ? 104 : 122;
+    const subLeft = modeW + 12;
+    html = '<div class="dropdown-backdrop" data-act="closeMenu"></div>'
+      + '<div class="dropdown mode-menu" style="top:' + dropdownTop + 'px;width:' + modeW + 'px">';
+    for (const it of items) {
+      const active = state.mode === it.id;
+      const hoverOn = it.submenu && commitsSubmenuOpen;
+      html += '<div class="menu-item' + (hoverOn ? ' in-range' : '') + '" data-mode="' + it.id + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(it.label) + '</span></span>'
+        + (it.submenu
+            ? '<span class="menu-item-detail">' + (active ? '✓ ' : '') + '›</span>'
+            : (active ? '<span class="menu-check">✓</span>' : ''))
+        + '</div>';
+    }
+    html += '</div>';
+    if (commitsSubmenuOpen) {
+      html += '<div class="dropdown side-submenu" data-submenu="commits" style="top:' + dropdownTop + 'px;left:' + subLeft + 'px">'
+        + renderCommitsPanelContent()
+        + '</div>';
+    }
+  } else if (openMenu === 'commits') {
+    html = '<div class="dropdown-backdrop" data-act="closeMenu"></div>'
+      + '<div class="dropdown commits-menu" ' + dropStyle + '>'
+      + renderCommitsPanelContent()
+      + '</div>';
+  } else if (openMenu === 'base') {
+    const q = baseQuery.trim().toLowerCase();
+    const branches = state.baseOptions.filter(o => !q || o.label.toLowerCase().includes(q) || o.ref.toLowerCase().includes(q));
+    html = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + '<input class="search-box" id="base-search" type="text" placeholder="' + esc(t.searchBasePlaceholder) + '" value="' + esc(baseQuery) + '" />';
+    if (branches.length > 0) {
+      html += '<div class="menu-section">' + esc(t.sectionBranches) + '</div>';
+      for (const b of branches) {
+        const active = state.baseRef === b.ref;
+        html += '<div class="menu-item" data-base-ref="' + esc(b.ref) + '" data-base-label="' + esc(b.label) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(b.label) + '</span></span>'
+          + (active ? '<span class="menu-check">✓</span>' : '<span class="menu-item-detail">' + esc(b.detail) + '</span>')
+          + '</div>';
+      }
+    }
+    if (q && branches.length === 0) {
+      const custom = baseQuery.trim();
+      html += '<div class="menu-item" data-base-ref="' + esc(custom) + '" data-base-label="' + esc(custom) + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(t.useCustomBase.replace('{ref}', custom)) + '</span></span>'
+        + '</div>';
+    }
+    html += '</div>';
+  } else if (openMenu === 'worktree') {
+    html = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + '<div class="menu-section">' + esc(t.sectionWorktrees) + '</div>';
+    for (const wt of state.worktrees) {
+      const showBranch = wt.branch && wt.branch !== wt.name;
+      const subText = showBranch ? wt.branch + ' · ' + wt.shortPath : wt.shortPath;
+      html += '<div class="menu-item" data-wt-path="' + esc(wt.path) + '" title="' + esc(wt.path) + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(wt.name) + '</span>'
+        + (wt.isPrimary ? '<span class="wt-badge">' + esc(t.worktreeWorkspaceBadge) + '</span>' : '')
+        + '<span class="wt-path">' + esc(subText) + '</span>'
+        + '</span>'
+        + (wt.active ? '<span class="menu-check">✓</span>' : '')
+        + '</div>';
+    }
+    html += '</div>';
+  }
+
+  if (ctxMenu) {
+    const left = Math.min(ctxMenu.x, Math.max(8, window.innerWidth - 160));
+    const top = Math.min(ctxMenu.y, Math.max(8, window.innerHeight - 150));
+    html += '<div class="dropdown-backdrop" data-act="closeMenu"></div>'
+      + '<div class="ctx-menu" style="left:' + left + 'px;top:' + top + 'px">'
+      + '<div class="menu-item" data-act="openDiff" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openDiffLabel) + '</span></div>'
+      + (ctxMenu.status !== 'D'
+          ? '<div class="menu-item" data-act="openFile" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openFileTip) + '</span></div>'
+          : '')
+      + '<div class="menu-sep"></div>'
+      + '<div class="menu-item" data-act="copyAbsPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyAbsPathLabel) + '</span></div>'
+      + '<div class="menu-item" data-act="copyRelPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyPathTip) + '</span></div>'
+      + '</div>';
+  }
+
+  el.innerHTML = html;
+}
+
+function renderBody() {
+  const el = document.getElementById('body');
+  if (!state) {
+    el.innerHTML = '<div class="empty">...</div>';
+    return;
+  }
+  const t = state.i18n;
+  if (!state.hasRepo) {
+    el.innerHTML = '<div class="empty">' + esc(t.noRepo) + '</div>';
+    return;
+  }
+  const displayFiles = getFilteredSortedFiles();
+  if (state.error) {
+    el.innerHTML = '<div class="error-box">' + esc(state.error) + '</div>';
+  } else if (state.files.length === 0) {
+    el.innerHTML = '<div class="empty">' + esc(state.loading ? t.loading : t.noChanges) + '</div>';
+  } else if (displayFiles.length === 0) {
+    el.innerHTML = '<div class="empty">' + esc(t.noMatchFilter) + '</div>';
+  } else if (state.viewMode === 'tree') {
+    const tree = buildTree(displayFiles);
+    el.innerHTML = '<div class="file-list">' + renderTreeNodes(tree, 0) + '</div>';
+  } else {
+    el.innerHTML = '<div class="file-list">' + displayFiles.map(f => renderFileRow(f, 0, true)).join('') + '</div>';
+  }
+}
+
+function updateActiveFile(newPath) {
+  if (!state) return;
+  state.activeFilePath = newPath || '';
+  const body = document.getElementById('body');
+  const prev = body.querySelector('.file-row.active');
+  if (prev && prev.getAttribute('data-file') !== state.activeFilePath) {
+    prev.classList.remove('active');
+  }
+  if (state.activeFilePath) {
+    const rows = body.querySelectorAll('.file-row');
+    for (const r of rows) {
+      if (r.getAttribute('data-file') === state.activeFilePath) {
+        r.classList.add('active');
+        break;
+      }
+    }
+  }
+}
+
+function renderAll() {
+  renderToolbar();
+  renderOverlays();
+  renderBody();
 }
 
 // Single delegated click listener for high performance
 document.getElementById('app').addEventListener('click', e => {
+  // Checkbox click inside commit picker (hotel check-in / check-out range selection)
+  const cbEl = e.target.closest('[data-commit-check]');
+  if (cbEl) {
+    e.stopPropagation();
+    const idx = parseInt(cbEl.getAttribute('data-commit-check'), 10);
+    if (!Number.isNaN(idx)) {
+      if (rangeAnchorIdx === null) {
+        rangeAnchorIdx = idx;
+        rangeEndIdx = idx;
+      } else if (rangeAnchorIdx === rangeEndIdx) {
+        if (idx === rangeAnchorIdx) {
+          resetRangeDraft();
+        } else {
+          rangeEndIdx = idx;
+        }
+      } else {
+        rangeAnchorIdx = idx;
+        rangeEndIdx = idx;
+      }
+      renderOverlays();
+    }
+    return;
+  }
+
   const actEl = e.target.closest('[data-act]');
   if (actEl) {
     e.stopPropagation();
     const act = actEl.getAttribute('data-act');
     const p = actEl.getAttribute('data-path');
     switch (act) {
-      case 'openModeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'mode' ? null : 'mode'; commitsSubmenuOpen = false; commitQuery = ''; render(); return;
-      case 'openBaseMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); baseQuery = ''; openMenu = openMenu === 'base' ? null : 'base'; render(); document.getElementById('base-search')?.focus(); return;
-      case 'openCommitsMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); commitQuery = ''; openMenu = openMenu === 'commits' ? null : 'commits'; render(); return;
-      case 'openWorktreeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'worktree' ? null : 'worktree'; render(); return;
-      case 'backToMode': openMenu = 'mode'; commitsSubmenuOpen = false; render(); return;
-      case 'closeMenu': openMenu = null; commitsSubmenuOpen = false; ctxMenu = null; render(); return;
-      case 'toggleFilter': showFilter = !showFilter; if (!showFilter) fileFilter = ''; render(); if (showFilter) document.getElementById('file-filter')?.focus(); return;
+      case 'openModeMenu':
+        dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4);
+        openMenu = openMenu === 'mode' ? null : 'mode';
+        commitsSubmenuOpen = false;
+        commitQuery = '';
+        resetRangeDraft();
+        renderOverlays();
+        return;
+      case 'openBaseMenu':
+        dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4);
+        baseQuery = '';
+        openMenu = openMenu === 'base' ? null : 'base';
+        renderOverlays();
+        document.getElementById('base-search')?.focus();
+        return;
+      case 'openCommitsMenu':
+        dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4);
+        commitQuery = '';
+        resetRangeDraft();
+        openMenu = openMenu === 'commits' ? null : 'commits';
+        renderOverlays();
+        return;
+      case 'openWorktreeMenu':
+        dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4);
+        openMenu = openMenu === 'worktree' ? null : 'worktree';
+        renderOverlays();
+        return;
+      case 'closeMenu':
+        openMenu = null;
+        commitsSubmenuOpen = false;
+        ctxMenu = null;
+        resetRangeDraft();
+        renderOverlays();
+        return;
+      case 'cancelRange':
+        resetRangeDraft();
+        renderOverlays();
+        return;
+      case 'applyRange': {
+        const bounds = getDraftRangeBounds();
+        if (bounds && state?.recentCommits?.[bounds.start] && state?.recentCommits?.[bounds.end]) {
+          const newerHash = state.recentCommits[bounds.start].hash;
+          const olderHash = state.recentCommits[bounds.end].hash;
+          openMenu = null;
+          commitsSubmenuOpen = false;
+          commitQuery = '';
+          resetRangeDraft();
+          renderOverlays();
+          vscode.postMessage({ type: 'selectCommitRange', newerHash, olderHash });
+        }
+        return;
+      }
+      case 'toggleFilter':
+        showFilter = !showFilter;
+        if (!showFilter) fileFilter = '';
+        renderToolbar();
+        renderBody();
+        if (showFilter) document.getElementById('file-filter')?.focus();
+        return;
       case 'openAllChanges': vscode.postMessage({ type: 'openAllChanges' }); return;
       case 'toggleViewMode': vscode.postMessage({ type: 'toggleViewMode' }); return;
       case 'cycleSortOrder': vscode.postMessage({ type: 'cycleSortOrder' }); return;
       case 'refresh': vscode.postMessage({ type: 'refresh' }); return;
       case 'copyReviews': vscode.postMessage({ type: 'copyReviews' }); return;
       case 'clearReviews': vscode.postMessage({ type: 'clearReviews' }); return;
-      case 'toggleViewed': vscode.postMessage({ type: 'toggleViewed', dstAbsPath: p }); return;
-      case 'openDiff': ctxMenu = null; render(); vscode.postMessage({ type: 'openDiff', dstAbsPath: p }); return;
-      case 'openFile': ctxMenu = null; render(); vscode.postMessage({ type: 'openFile', dstAbsPath: p }); return;
-      case 'copyAbsPath': ctxMenu = null; render(); vscode.postMessage({ type: 'copyAbsPath', dstAbsPath: p }); return;
-      case 'copyRelPath': ctxMenu = null; render(); vscode.postMessage({ type: 'copyRelPath', dstAbsPath: p }); return;
+      case 'openDiff': ctxMenu = null; renderOverlays(); vscode.postMessage({ type: 'openDiff', dstAbsPath: p }); return;
+      case 'openFile': ctxMenu = null; renderOverlays(); vscode.postMessage({ type: 'openFile', dstAbsPath: p }); return;
+      case 'copyAbsPath': ctxMenu = null; renderOverlays(); vscode.postMessage({ type: 'copyAbsPath', dstAbsPath: p }); return;
+      case 'copyRelPath': ctxMenu = null; renderOverlays(); vscode.postMessage({ type: 'copyRelPath', dstAbsPath: p }); return;
       case 'stageFile': vscode.postMessage({ type: 'stageFile', dstAbsPath: p }); return;
       case 'unstageFile': vscode.postMessage({ type: 'unstageFile', dstAbsPath: p }); return;
       case 'discardFile': vscode.postMessage({ type: 'discardFile', dstAbsPath: p }); return;
@@ -1665,8 +1937,16 @@ document.getElementById('app').addEventListener('click', e => {
   const modeEl = e.target.closest('[data-mode]');
   if (modeEl) {
     const m = modeEl.getAttribute('data-mode');
-    if (m === 'commit') { commitsSubmenuOpen = !commitsSubmenuOpen; render(); }
-    else { openMenu = null; commitsSubmenuOpen = false; vscode.postMessage({ type: 'setMode', mode: m }); render(); }
+    if (m === 'commit') {
+      commitsSubmenuOpen = !commitsSubmenuOpen;
+      renderOverlays();
+    } else {
+      openMenu = null;
+      commitsSubmenuOpen = false;
+      resetRangeDraft();
+      renderOverlays();
+      vscode.postMessage({ type: 'setMode', mode: m });
+    }
     return;
   }
 
@@ -1675,32 +1955,33 @@ document.getElementById('app').addEventListener('click', e => {
     openMenu = null;
     commitsSubmenuOpen = false;
     commitQuery = '';
+    resetRangeDraft();
+    renderOverlays();
     vscode.postMessage({
       type: 'selectCommit',
       hash: commitEl.getAttribute('data-commit'),
       extendRange: Boolean(e.shiftKey),
     });
-    render();
     return;
   }
 
   const baseEl = e.target.closest('[data-base-ref]');
   if (baseEl) {
     openMenu = null;
+    renderOverlays();
     vscode.postMessage({
       type: 'setBase',
       ref: baseEl.getAttribute('data-base-ref'),
       label: baseEl.getAttribute('data-base-label'),
     });
-    render();
     return;
   }
 
   const wtEl = e.target.closest('[data-wt-path]');
   if (wtEl) {
     openMenu = null;
+    renderOverlays();
     vscode.postMessage({ type: 'selectWorktree', path: wtEl.getAttribute('data-wt-path') });
-    render();
     return;
   }
 
@@ -1709,7 +1990,7 @@ document.getElementById('app').addEventListener('click', e => {
     const folder = folderEl.getAttribute('data-folder');
     if (collapsedFolders.has(folder)) collapsedFolders.delete(folder);
     else collapsedFolders.add(folder);
-    render();
+    renderBody();
     return;
   }
 
@@ -1719,26 +2000,23 @@ document.getElementById('app').addEventListener('click', e => {
   }
 });
 
-// Delegated input & keydown listeners
+// Delegated input & keydown listeners (targeted container updates only!)
 document.getElementById('app').addEventListener('input', e => {
   if (e.target.id === 'base-search') {
     baseQuery = e.target.value;
     const pos = e.target.selectionStart;
-    render();
+    renderOverlays();
     const next = document.getElementById('base-search');
     if (next) { next.focus(); next.setSelectionRange(pos, pos); }
   } else if (e.target.id === 'commit-search') {
     commitQuery = e.target.value;
     const pos = e.target.selectionStart;
-    render();
+    renderOverlays();
     const next = document.getElementById('commit-search');
     if (next) { next.focus(); next.setSelectionRange(pos, pos); }
   } else if (e.target.id === 'file-filter') {
     fileFilter = e.target.value;
-    const pos = e.target.selectionStart;
-    render();
-    const next = document.getElementById('file-filter');
-    if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+    renderBody();
   }
 });
 
@@ -1747,24 +2025,27 @@ document.getElementById('app').addEventListener('keydown', e => {
     if (e.key === 'Enter' && baseQuery.trim()) {
       const val = baseQuery.trim();
       openMenu = null;
+      renderOverlays();
       vscode.postMessage({ type: 'setBase', ref: val, label: val });
-      render();
     } else if (e.key === 'Escape') {
       openMenu = null;
-      render();
+      renderOverlays();
     }
   } else if (e.target.id === 'commit-search' && e.key === 'Escape') {
     openMenu = null;
+    commitsSubmenuOpen = false;
     commitQuery = '';
-    render();
+    resetRangeDraft();
+    renderOverlays();
   } else if (e.target.id === 'file-filter' && e.key === 'Escape') {
     showFilter = false;
     fileFilter = '';
-    render();
+    renderToolbar();
+    renderBody();
   }
 });
 
-// Hover over "Committed" in mode menu -> auto-expand commit history (Codex style)
+// Codex-style hover over "Committed" -> open side popover without blocking "Branch" below
 document.getElementById('app').addEventListener('mouseover', e => {
   if (openMenu !== 'mode') return;
   const overCommitRow = e.target.closest('[data-mode="commit"]');
@@ -1775,9 +2056,9 @@ document.getElementById('app').addEventListener('mouseover', e => {
       submenuTimer = setTimeout(() => {
         if (openMenu === 'mode' && !commitsSubmenuOpen) {
           commitsSubmenuOpen = true;
-          render();
+          renderOverlays();
         }
-      }, 90);
+      }, 75);
     }
     return;
   }
@@ -1788,9 +2069,10 @@ document.getElementById('app').addEventListener('mouseover', e => {
       if (openMenu === 'mode' && commitsSubmenuOpen) {
         commitsSubmenuOpen = false;
         commitQuery = '';
-        render();
+        resetRangeDraft();
+        renderOverlays();
       }
-    }, 150);
+    }, 120);
   }
 });
 
@@ -1803,7 +2085,8 @@ function dismissOverlays() {
     ctxMenu = null;
     commitQuery = '';
     baseQuery = '';
-    render();
+    resetRangeDraft();
+    renderOverlays();
   }
 }
 window.addEventListener('blur', dismissOverlays);
@@ -1824,19 +2107,22 @@ document.getElementById('app').addEventListener('contextmenu', e => {
   const dstPath = fileEl.getAttribute('data-file');
   const fileObj = state?.files?.find(f => f.dstAbsPath === dstPath);
   openMenu = null;
+  commitsSubmenuOpen = false;
   ctxMenu = { x: e.clientX, y: e.clientY, path: dstPath, status: fileObj?.status || 'M' };
-  render();
+  renderOverlays();
 });
 
 window.addEventListener('message', event => {
   if (event.data?.type === 'state') {
     state = event.data.payload;
-    render();
+    renderAll();
+  } else if (event.data?.type === 'activeFile') {
+    updateActiveFile(event.data.path);
   } else if (event.data?.type === 'reviewsCopied') {
     copiedJustNow = true;
-    render();
+    renderToolbar();
     if (copiedTimer) clearTimeout(copiedTimer);
-    copiedTimer = setTimeout(() => { copiedJustNow = false; render(); }, 1800);
+    copiedTimer = setTimeout(() => { copiedJustNow = false; renderToolbar(); }, 1800);
   }
 });
 

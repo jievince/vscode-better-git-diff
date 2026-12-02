@@ -133,7 +133,7 @@ function mainlinePriorityScore(refName: string): number {
     return 40;
 }
 
-export async function getDefaultBranch(repo: Repository, head: Ref): Promise<string | undefined> {
+export async function getDefaultBranch(repo: Repository, head: Ref, existingRefs?: Ref[]): Promise<string | undefined> {
     const headRef = head.name || head.commit;
     const candidates: string[] = [];
     const addCandidate = (refName: string | undefined) => {
@@ -170,7 +170,7 @@ export async function getDefaultBranch(repo: Repository, head: Ref): Promise<str
     // 2. Check well-known mainline branch names that actually exist in the repo
     let existingRefNames = new Set<string>();
     try {
-        const refs = await repo.getRefs();
+        const refs = existingRefs ?? await repo.getRefs();
         existingRefNames = new Set(refs.map(r => r.name).filter((n): n is string => !!n));
     } catch {
         // ignore

@@ -38,6 +38,9 @@ export interface I18nStrings {
     currentBadge: string;
     commitRangeHint: string;
     commitsRangeLabel: string;
+    rangeSelectedLabel: string;
+    applyLabel: string;
+    cancelLabel: string;
     openAllDiffTip: string;
     viewTreeTip: string;
     viewListTip: string;
@@ -89,8 +92,11 @@ const ZH: I18nStrings = {
     useCustomBase: '使用 "{ref}" 作为基线',
     defaultBadge: '默认',
     currentBadge: '当前',
-    commitRangeHint: '单击查看单个提交 · Shift+点击选择范围',
+    commitRangeHint: '点击查看单个提交 · 勾选首尾选择区间',
     commitsRangeLabel: '{n} 个提交 · {from}..{to}',
+    rangeSelectedLabel: '已选 {n} 个提交',
+    applyLabel: '确定',
+    cancelLabel: '取消',
     openAllDiffTip: '一页查看全部改动 (PR Multi-File Diff)',
     viewTreeTip: '切换为目录树',
     viewListTip: '切换为平铺列表',
@@ -142,8 +148,11 @@ const EN: I18nStrings = {
     useCustomBase: 'Use "{ref}" as baseline',
     defaultBadge: 'default',
     currentBadge: 'current',
-    commitRangeHint: 'Click for single commit · Shift+click for range',
+    commitRangeHint: 'Click for single · Check start & end for range',
     commitsRangeLabel: '{n} commits · {from}..{to}',
+    rangeSelectedLabel: '{n} commits selected',
+    applyLabel: 'Apply',
+    cancelLabel: 'Cancel',
     openAllDiffTip: 'Open All Changes (PR Multi-File Diff)',
     viewTreeTip: 'Switch to Tree View',
     viewListTip: 'Switch to List View',
