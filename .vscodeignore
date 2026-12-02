@@ -1,0 +1,10 @@
+.vscode
+.github
+node_modules
+out/
+src/
+screenshots/
+*.vsix
+.gitignore
+tsconfig.json
+webpack.config.js

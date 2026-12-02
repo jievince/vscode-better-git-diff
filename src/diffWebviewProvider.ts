@@ -1,0 +1,1724 @@
+import * as path from 'path';
+import * as fs from 'fs';
+import * as crypto from 'crypto';
+import {
+    WebviewViewProvider, WebviewView, WebviewViewResolveContext, CancellationToken,
+    Uri, Disposable, OutputChannel, Memento, workspace, commands, window, env,
+    TextDocumentShowOptions
+} from 'vscode';
+import { Git, Repository } from './git/git';
+import { API as GitAPI } from './typings/git';
+import {
+    getDefaultBranch, getDiffStatuses, diffTrees, getRecentCommits,
+    getGitRepositoryFolders, getEmptyTreeId, listWorktrees, rmFile,
+    MAINLINE_BRANCH_PRIORITY, IDiffStatus, IRecentCommitInfo, IWorktreeInfo, StatusCode
+} from './gitHelper';
+import { normalizePath } from './fsUtils';
+import { debounce } from './git/decorators';
+import { getStrings, I18nStrings } from './i18n';
+import { ReviewCommentManager } from './reviewComments';
+
+export type DiffMode = 'branch' | 'uncommitted' | 'unstaged' | 'staged' | 'commit';
+type BranchDiffStrategy = 'mergeBase' | 'direct';
+type ViewMode = 'tree' | 'list';
+type SortOrder = 'path' | 'changes' | 'status';
+
+interface BaseOption {
+    ref: string;
+    label: string;
+    detail: string;
+    kind: 'branch' | 'commit';
+    isAuto?: boolean;
+}
+
+interface SerializedFile {
+    srcAbsPath: string;
+    dstAbsPath: string;
+    dstRelPath: string;
+    fileName: string;
+    dirPath: string;
+    status: StatusCode;
+    insertions: number | null;
+    deletions: number | null;
+    isBinary: boolean;
+}
+
+interface SerializedWorktree {
+    path: string;
+    shortPath: string;
+    name: string;
+    branch: string;
+    active: boolean;
+    isPrimary: boolean;
+}
+
+interface WebviewStatePayload {
+    i18n: I18nStrings;
+    hasRepo: boolean;
+    repoName: string;
+    currentBranch: string;
+    mode: DiffMode;
+    branchStrategy: BranchDiffStrategy;
+    baseRef: string;
+    baseLabel: string;
+    selectedCommit: IRecentCommitInfo | null;
+    viewMode: ViewMode;
+    sortOrder: SortOrder;
+    totalInsertions: number;
+    totalDeletions: number;
+    files: SerializedFile[];
+    baseOptions: BaseOption[];
+    recentCommits: IRecentCommitInfo[];
+    worktrees: SerializedWorktree[];
+    activeFilePath: string;
+    reviewCount: number;
+    loading: boolean;
+    error: string | null;
+}
+
+const INDEX_REF = '';
+
+export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
+    private view: WebviewView | undefined;
+    private repo: Repository | undefined;
+    private primaryRepoRoot = '';
+    private activeRepoRoot = '';
+    private currentBranch = '';
+    private mode: DiffMode = 'branch';
+    private branchStrategy: BranchDiffStrategy = 'mergeBase';
+    private baseRef = '';
+    private baseIsCommit = false;
+    private baseLabel = '';
+    private mergeBase = '';
+    private selectedCommit: IRecentCommitInfo | null = null;
+    private selectedCommitParent = '';
+    private viewMode: ViewMode = 'tree';
+    private sortOrder: SortOrder = 'path';
+
+    private activeFilePath = '';
+
+    private files: IDiffStatus[] = [];
+    private baseOptions: BaseOption[] = [];
+    private recentCommits: IRecentCommitInfo[] = [];
+    private worktrees: IWorktreeInfo[] = [];
+    private loading = false;
+    private error: string | null = null;
+
+    private readonly disposables: Disposable[] = [];
+    private repoWatcher: Disposable | undefined;
+
+    constructor(
+        private readonly git: Git,
+        private readonly gitApi: GitAPI,
+        private readonly outputChannel: OutputChannel,
+        private readonly globalState: Memento,
+        private readonly reviewManager: ReviewCommentManager,
+    ) {
+        this.viewMode = this.globalState.get<ViewMode>('bdv.viewMode', 'tree');
+        this.sortOrder = this.globalState.get<SortOrder>('bdv.sortOrder', 'path');
+        this.branchStrategy = this.globalState.get<BranchDiffStrategy>('bdv.branchStrategy', 'mergeBase');
+
+        this.disposables.push(
+            this.gitApi.onDidOpenRepository(() => this.scheduleRefresh()),
+            this.gitApi.onDidCloseRepository(() => this.scheduleRefresh()),
+            this.gitApi.onDidChangeState(() => this.scheduleRefresh()),
+            this.reviewManager.onDidChangeCount(() => this.postState()),
+            window.onDidChangeActiveTextEditor(editor => {
+                const fsPath = editor?.document?.uri?.fsPath;
+                if (fsPath && fsPath !== this.activeFilePath) {
+                    this.activeFilePath = normalizePath(fsPath);
+                    this.postState();
+                }
+            }),
+            workspace.onDidSaveTextDocument(() => this.scheduleRefresh()),
+            workspace.onDidCreateFiles(() => this.scheduleRefresh()),
+            workspace.onDidDeleteFiles(() => this.scheduleRefresh()),
+            workspace.onDidRenameFiles(() => this.scheduleRefresh()),
+        );
+    }
+
+    getActiveRepoRoot(): string {
+        return this.activeRepoRoot;
+    }
+
+    resolveWebviewView(
+        webviewView: WebviewView,
+        _context: WebviewViewResolveContext,
+        _token: CancellationToken,
+    ): void {
+        this.view = webviewView;
+        webviewView.webview.options = {
+            enableScripts: true,
+        };
+        webviewView.webview.html = this.getHtml(webviewView.webview);
+
+        webviewView.webview.onDidReceiveMessage(async msg => {
+            try {
+                switch (msg.type) {
+                    case 'ready':
+                    case 'refresh':
+                        await this.refresh();
+                        break;
+                    case 'setMode':
+                        await this.setMode(msg.mode as DiffMode);
+                        break;
+                    case 'setBranchStrategy':
+                        await this.setBranchStrategy(msg.strategy as BranchDiffStrategy);
+                        break;
+                    case 'selectCommit':
+                        await this.selectCommit(msg.hash as string);
+                        break;
+                    case 'setBase':
+                        await this.setBase(msg.ref as string, Boolean(msg.isCommit), msg.label as string | undefined);
+                        break;
+                    case 'selectWorktree':
+                        await this.selectWorktree(msg.path as string);
+                        break;
+                    case 'toggleViewMode':
+                        this.viewMode = this.viewMode === 'tree' ? 'list' : 'tree';
+                        await this.globalState.update('bdv.viewMode', this.viewMode);
+                        this.postState();
+                        break;
+                    case 'cycleSortOrder': {
+                        const order: SortOrder[] = ['path', 'changes', 'status'];
+                        this.sortOrder = order[(order.indexOf(this.sortOrder) + 1) % order.length];
+                        await this.globalState.update('bdv.sortOrder', this.sortOrder);
+                        this.postState();
+                        break;
+                    }
+                    case 'openDiff':
+                        await this.openFileDiff(msg.dstAbsPath as string);
+                        break;
+                    case 'openFile':
+                        await this.openRawFile(msg.dstAbsPath as string);
+                        break;
+                    case 'copyAbsPath':
+                        await env.clipboard.writeText(msg.dstAbsPath as string);
+                        break;
+                    case 'copyRelPath':
+                        await this.copyRelPath(msg.dstAbsPath as string);
+                        break;
+                    case 'stageFile':
+                        await this.stageFile(msg.dstAbsPath as string);
+                        break;
+                    case 'unstageFile':
+                        await this.unstageFile(msg.dstAbsPath as string);
+                        break;
+                    case 'discardFile':
+                        await this.discardFile(msg.dstAbsPath as string);
+                        break;
+                    case 'openAllChanges':
+                        await this.openAllChanges();
+                        break;
+                    case 'copyReviews': {
+                        const ok = await this.reviewManager.copyForAI();
+                        if (ok && this.view) {
+                            void this.view.webview.postMessage({ type: 'reviewsCopied' });
+                        }
+                        break;
+                    }
+                    case 'clearReviews':
+                        this.reviewManager.clearAll();
+                        break;
+                }
+            } catch (e: any) {
+                this.log('Action failed', e);
+                this.error = e?.message || String(e);
+                this.postState();
+            }
+        }, undefined, this.disposables);
+
+        webviewView.onDidChangeVisibility(() => {
+            if (webviewView.visible) {
+                void this.refresh();
+            }
+        }, undefined, this.disposables);
+
+        void this.refresh();
+    }
+
+    @debounce(450)
+    private scheduleRefresh() {
+        if (this.view?.visible) {
+            void this.refresh();
+        }
+    }
+
+    private log(msg: string, err?: unknown) {
+        if (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            this.outputChannel.appendLine(`${msg}: ${detail}`);
+        } else {
+            this.outputChannel.appendLine(msg);
+        }
+    }
+
+    private async openRepoAt(targetRoot: string): Promise<Repository> {
+        const norm = normalizePath(targetRoot);
+        if (this.repo && this.activeRepoRoot === norm) {
+            return this.repo;
+        }
+        this.activeRepoRoot = norm;
+        const dotGit = await this.git.getRepositoryDotGit(norm);
+        this.repo = this.git.open(norm, dotGit);
+        this.currentBranch = '';
+        this.baseRef = '';
+        this.baseIsCommit = false;
+        this.baseLabel = '';
+        this.mergeBase = '';
+        this.selectedCommit = null;
+
+        this.repoWatcher?.dispose();
+        const gitApiRepo = this.gitApi.getRepository(Uri.file(norm));
+        if (gitApiRepo) {
+            this.repoWatcher = gitApiRepo.state.onDidChange(() => this.scheduleRefresh());
+        }
+        return this.repo;
+    }
+
+    private async ensureRepository(): Promise<Repository | undefined> {
+        const roots = getGitRepositoryFolders(this.gitApi, true);
+        if (roots.length === 0) {
+            this.repo = undefined;
+            this.primaryRepoRoot = '';
+            this.activeRepoRoot = '';
+            this.worktrees = [];
+            return undefined;
+        }
+        const primary = normalizePath(roots[0]);
+        if (this.primaryRepoRoot !== primary) {
+            this.primaryRepoRoot = primary;
+            await this.openRepoAt(primary);
+        } else if (!this.repo) {
+            await this.openRepoAt(this.activeRepoRoot || primary);
+        }
+        return this.repo;
+    }
+
+    private getStoredBaseKey(): string {
+        return `bdv.base.${this.activeRepoRoot}.${this.currentBranch}`;
+    }
+
+    async setMode(mode: DiffMode): Promise<void> {
+        this.mode = mode;
+        if (mode === 'commit' && !this.selectedCommit && this.recentCommits.length > 0) {
+            this.selectedCommit = this.recentCommits[0];
+        }
+        await this.refresh();
+    }
+
+    async setBranchStrategy(strategy: BranchDiffStrategy): Promise<void> {
+        this.branchStrategy = strategy;
+        await this.globalState.update('bdv.branchStrategy', strategy);
+        await this.refresh();
+    }
+
+    async selectCommit(hash: string): Promise<void> {
+        const found = this.recentCommits.find(c => c.hash === hash) ?? null;
+        if (!found) {
+            return;
+        }
+        this.mode = 'commit';
+        this.selectedCommit = found;
+        await this.refresh();
+    }
+
+    async setBase(ref: string, isCommit: boolean, label?: string): Promise<void> {
+        const trimmed = ref.trim();
+        if (!trimmed) {
+            return;
+        }
+        this.mode = 'branch';
+        this.baseRef = trimmed;
+        this.baseIsCommit = isCommit;
+        this.baseLabel = label || trimmed;
+        if (this.activeRepoRoot && this.currentBranch) {
+            await this.globalState.update(this.getStoredBaseKey(), {
+                ref: this.baseRef,
+                isCommit: this.baseIsCommit,
+                label: this.baseLabel,
+            });
+        }
+        await this.refresh();
+    }
+
+    async selectWorktree(wtPath: string): Promise<void> {
+        if (!wtPath) {
+            return;
+        }
+        await this.openRepoAt(wtPath);
+        await this.refresh();
+    }
+
+    private getDiffEndpoints(): { leftRef: string; rightRef: string | null } {
+        switch (this.mode) {
+            case 'uncommitted':
+                return { leftRef: 'HEAD', rightRef: null };
+            case 'unstaged':
+                return { leftRef: INDEX_REF, rightRef: null };
+            case 'staged':
+                return { leftRef: 'HEAD', rightRef: INDEX_REF };
+            case 'commit':
+                return {
+                    leftRef: this.selectedCommitParent || 'HEAD~1',
+                    rightRef: this.selectedCommit?.hash || 'HEAD',
+                };
+            case 'branch':
+            default:
+                return { leftRef: this.mergeBase || this.baseRef || 'HEAD', rightRef: null };
+        }
+    }
+
+    async refresh(): Promise<void> {
+        const repo = await this.ensureRepository();
+        if (!repo) {
+            this.files = [];
+            this.baseOptions = [];
+            this.recentCommits = [];
+            this.worktrees = [];
+            this.error = null;
+            this.postState();
+            return;
+        }
+
+        this.loading = true;
+        this.error = null;
+        this.postState();
+
+        try {
+            const [head, refs, recentCommits, worktrees] = await Promise.all([
+                repo.getHEAD(),
+                repo.getRefs(),
+                getRecentCommits(repo, 25),
+                listWorktrees(repo).catch(() => [] as IWorktreeInfo[]),
+            ]);
+            this.worktrees = worktrees;
+            this.recentCommits = recentCommits;
+
+            const headRef = head.name || head.commit || 'HEAD';
+            const newBranch = head.name || (head.commit ? head.commit.slice(0, 7) : 'HEAD');
+            if (newBranch !== this.currentBranch) {
+                this.currentBranch = newBranch;
+                const stored = this.globalState.get<{ ref: string; isCommit: boolean; label: string }>(this.getStoredBaseKey());
+                if (stored?.ref) {
+                    this.baseRef = stored.ref;
+                    this.baseIsCommit = stored.isCommit;
+                    this.baseLabel = stored.label || stored.ref;
+                } else {
+                    this.baseRef = '';
+                    this.baseIsCommit = false;
+                    this.baseLabel = '';
+                }
+            }
+
+            const autoBase = await getDefaultBranch(repo, head);
+            const baseOptions: BaseOption[] = [];
+            const seenRefs = new Set<string>();
+            const mainlineSet = new Set(MAINLINE_BRANCH_PRIORITY);
+            const namedRefs = refs.filter(r => r.name);
+            const s = getStrings();
+
+            if (autoBase) {
+                seenRefs.add(autoBase);
+                baseOptions.push({
+                    ref: autoBase,
+                    label: autoBase,
+                    detail: s.defaultBadge,
+                    kind: 'branch',
+                    isAuto: true,
+                });
+            }
+            const mainlineRefs = namedRefs
+                .filter(r => r.name && mainlineSet.has(r.name) && !seenRefs.has(r.name))
+                .sort((a, b) => MAINLINE_BRANCH_PRIORITY.indexOf(a.name!) - MAINLINE_BRANCH_PRIORITY.indexOf(b.name!));
+            for (const r of mainlineRefs) {
+                seenRefs.add(r.name!);
+                baseOptions.push({
+                    ref: r.name!,
+                    label: r.name!,
+                    detail: (r.commit || '').slice(0, 7),
+                    kind: 'branch',
+                });
+            }
+            recentCommits.forEach((c, idx) => {
+                if (idx === 0) {
+                    return;
+                }
+                baseOptions.push({
+                    ref: c.hash,
+                    label: `HEAD~${idx} · ${c.subject || c.shortHash}`,
+                    detail: c.relativeDate || c.shortHash,
+                    kind: 'commit',
+                });
+            });
+            this.baseOptions = baseOptions;
+
+            if (!this.baseRef) {
+                this.baseRef = autoBase || mainlineRefs[0]?.name || 'HEAD';
+                this.baseIsCommit = false;
+                this.baseLabel = this.baseRef;
+            }
+
+            if (this.mode === 'branch') {
+                if (this.branchStrategy === 'direct' || this.baseIsCommit || this.baseRef === head.name || this.baseRef === 'HEAD') {
+                    this.mergeBase = this.baseRef;
+                } else {
+                    try {
+                        this.mergeBase = (await repo.getMergeBase(headRef, this.baseRef)) || this.baseRef;
+                    } catch {
+                        this.mergeBase = this.baseRef;
+                    }
+                }
+            }
+
+            if (this.mode === 'commit') {
+                if (!this.selectedCommit && recentCommits.length > 0) {
+                    this.selectedCommit = recentCommits[0];
+                }
+                if (this.selectedCommit) {
+                    try {
+                        const res = await repo.exec(['rev-parse', `${this.selectedCommit.hash}^`]);
+                        this.selectedCommitParent = res.stdout.trim();
+                    } catch {
+                        this.selectedCommitParent = await getEmptyTreeId(repo);
+                    }
+                }
+            }
+
+            const { leftRef, rightRef } = this.getDiffEndpoints();
+            if (rightRef === INDEX_REF) {
+                this.files = await getDiffStatuses(repo, leftRef, true, 50, true, true, true);
+            } else if (rightRef !== null) {
+                this.files = await diffTrees(repo, leftRef, rightRef, true, 50, true);
+            } else {
+                this.files = await getDiffStatuses(repo, leftRef, true, 50, false, false, true);
+            }
+            this.files = this.files.filter(f => !f.isSubmodule);
+        } catch (e: any) {
+            this.log('Refresh failed', e);
+            this.error = e?.message || String(e);
+            this.files = [];
+        } finally {
+            this.loading = false;
+            this.postState();
+        }
+    }
+
+    private async openFileDiff(dstAbsPath: string): Promise<void> {
+        const file = this.files.find(f => f.dstAbsPath === dstAbsPath);
+        if (!file) {
+            return;
+        }
+        this.activeFilePath = normalizePath(file.dstAbsPath);
+        this.postState();
+        const { leftRef, rightRef } = this.getDiffEndpoints();
+        const right = rightRef === null
+            ? Uri.file(file.dstAbsPath)
+            : this.gitApi.toGitUri(Uri.file(file.dstAbsPath), rightRef);
+        const left = this.gitApi.toGitUri(Uri.file(file.srcAbsPath), leftRef);
+        const options: TextDocumentShowOptions = { preview: true };
+
+        if (file.status === 'U' || file.status === 'A') {
+            await commands.executeCommand('vscode.open', right, options);
+            return;
+        }
+        if (file.status === 'D') {
+            await commands.executeCommand('vscode.open', left, options);
+            return;
+        }
+        const filename = path.basename(file.dstAbsPath);
+        const rightLabel = rightRef === null
+            ? 'Working Tree'
+            : (rightRef === INDEX_REF ? 'Staged' : rightRef.slice(0, 7));
+        await commands.executeCommand('vscode.diff', left, right, `${filename} (${rightLabel})`, options);
+    }
+
+    private async openRawFile(dstAbsPath: string): Promise<void> {
+        await commands.executeCommand('vscode.open', Uri.file(dstAbsPath), { preview: false });
+    }
+
+    private async copyRelPath(dstAbsPath: string): Promise<void> {
+        const rel = this.activeRepoRoot
+            ? path.relative(this.activeRepoRoot, dstAbsPath).split(path.sep).join('/')
+            : dstAbsPath;
+        await env.clipboard.writeText(rel);
+    }
+
+    private async stageFile(dstAbsPath: string): Promise<void> {
+        if (!this.repo) {
+            return;
+        }
+        await this.repo.exec(['add', '--', dstAbsPath]);
+        await this.refresh();
+    }
+
+    private async unstageFile(dstAbsPath: string): Promise<void> {
+        if (!this.repo) {
+            return;
+        }
+        await this.repo.exec(['reset', 'HEAD', '--', dstAbsPath]);
+        await this.refresh();
+    }
+
+    private async discardFile(dstAbsPath: string): Promise<void> {
+        if (!this.repo) {
+            return;
+        }
+        const file = this.files.find(f => f.dstAbsPath === dstAbsPath);
+        if (!file) {
+            return;
+        }
+        const s = getStrings();
+        const fileName = path.basename(dstAbsPath);
+        const confirmed = await window.showWarningMessage(
+            s.discardConfirm.replace('{file}', fileName),
+            { modal: true },
+            s.discardButton,
+        );
+        if (confirmed !== s.discardButton) {
+            return;
+        }
+        if (file.status === 'U') {
+            await fs.promises.unlink(dstAbsPath);
+        } else if (file.status === 'A') {
+            await rmFile(this.repo, dstAbsPath);
+        } else if (this.mode === 'unstaged') {
+            await this.repo.exec(['checkout', '--', dstAbsPath]);
+        } else {
+            await this.repo.exec(['checkout', 'HEAD', '--', dstAbsPath]);
+        }
+        await this.refresh();
+    }
+
+    async openAllChanges(): Promise<void> {
+        if (this.files.length === 0) {
+            return;
+        }
+        const { leftRef, rightRef } = this.getDiffEndpoints();
+        const resources: [Uri, Uri | undefined, Uri | undefined][] = [];
+
+        for (const file of this.files) {
+            const right = rightRef === null
+                ? Uri.file(file.dstAbsPath)
+                : this.gitApi.toGitUri(Uri.file(file.dstAbsPath), rightRef);
+            const left = this.gitApi.toGitUri(Uri.file(file.srcAbsPath), leftRef);
+
+            if (file.status === 'A' || file.status === 'U') {
+                resources.push([right, undefined, right]);
+            } else if (file.status === 'D') {
+                resources.push([Uri.file(file.srcAbsPath), left, undefined]);
+            } else {
+                resources.push([right, left, right]);
+            }
+        }
+
+        const title = this.mode === 'branch'
+            ? `Diff vs ${this.baseLabel || this.baseRef}`
+            : this.mode === 'commit' && this.selectedCommit
+                ? `Commit ${this.selectedCommit.shortHash}`
+                : `Changes (${this.mode})`;
+        await commands.executeCommand('vscode.changes', title, resources);
+    }
+
+    private postState(): void {
+        if (!this.view) {
+            return;
+        }
+        let totalInsertions = 0;
+        let totalDeletions = 0;
+
+        const serializedFiles: SerializedFile[] = this.files.map(f => {
+            const rel = path.relative(this.activeRepoRoot, f.dstAbsPath).split(path.sep).join('/');
+            const dir = path.dirname(rel);
+            const ins = f.stats?.insertions ?? null;
+            const del = f.stats?.deletions ?? null;
+            if (ins) {
+                totalInsertions += ins;
+            }
+            if (del) {
+                totalDeletions += del;
+            }
+            return {
+                srcAbsPath: f.srcAbsPath,
+                dstAbsPath: f.dstAbsPath,
+                dstRelPath: rel,
+                fileName: path.basename(f.dstAbsPath),
+                dirPath: dir === '.' ? '' : dir,
+                status: f.status,
+                insertions: ins,
+                deletions: del,
+                isBinary: f.stats?.isBinary ?? false,
+            };
+        });
+
+        const homeDir = process.env.HOME || process.env.USERPROFILE || '';
+        const shortenPath = (p: string) => {
+            if (homeDir && p.startsWith(homeDir)) {
+                return '~' + p.slice(homeDir.length);
+            }
+            return p;
+        };
+        const serializedWorktrees: SerializedWorktree[] = this.worktrees
+            .map(wt => {
+                const normWt = normalizePath(wt.path);
+                return {
+                    path: wt.path,
+                    shortPath: shortenPath(wt.path),
+                    name: path.basename(wt.path),
+                    branch: wt.branch || wt.head.slice(0, 7),
+                    active: normWt === this.activeRepoRoot,
+                    isPrimary: normWt === this.primaryRepoRoot,
+                };
+            })
+            .sort((a, b) => (a.isPrimary === b.isPrimary ? a.name.localeCompare(b.name) : (a.isPrimary ? -1 : 1)));
+
+        const payload: WebviewStatePayload = {
+            i18n: getStrings(),
+            hasRepo: !!this.repo,
+            repoName: this.activeRepoRoot ? path.basename(this.activeRepoRoot) : '',
+            currentBranch: this.currentBranch,
+            mode: this.mode,
+            branchStrategy: this.branchStrategy,
+            baseRef: this.baseRef,
+            baseLabel: this.baseLabel || this.baseRef,
+            selectedCommit: this.selectedCommit,
+            viewMode: this.viewMode,
+            sortOrder: this.sortOrder,
+            totalInsertions,
+            totalDeletions,
+            files: serializedFiles,
+            baseOptions: this.baseOptions,
+            recentCommits: this.recentCommits,
+            worktrees: serializedWorktrees,
+            activeFilePath: this.activeFilePath,
+            reviewCount: this.reviewManager.count,
+            loading: this.loading,
+            error: this.error,
+        };
+
+        void this.view.webview.postMessage({ type: 'state', payload });
+    }
+
+    private getHtml(webview: WebviewView['webview']): string {
+        const nonce = crypto.randomBytes(16).toString('base64');
+        const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+
+        return /* html */ `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    --pill-radius: 999px;
+    --green: var(--vscode-gitDecoration-addedResourceForeground, #16a34a);
+    --red: var(--vscode-gitDecoration-deletedResourceForeground, #dc2626);
+    --amber: var(--vscode-gitDecoration-modifiedResourceForeground, #d97706);
+    --teal: var(--vscode-gitDecoration-untrackedResourceForeground, #0d9488);
+    --border: var(--vscode-panel-border, rgba(128,128,128,0.22));
+    --surface: var(--vscode-sideBar-background);
+    --hover: var(--vscode-list-hoverBackground);
+    --menu-bg: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+    --menu-fg: var(--vscode-menu-foreground, var(--vscode-foreground));
+    --menu-border: var(--vscode-menu-border, var(--border));
+    --muted: var(--vscode-descriptionForeground);
+    --accent: var(--vscode-focusBorder, #3b82f6);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size, 13px);
+    color: var(--vscode-foreground);
+    background: var(--surface);
+    user-select: none;
+    overflow-x: hidden;
+  }
+
+  .toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 7px 8px 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+  }
+  .row-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .row-actions {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    flex-shrink: 0;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--pill-radius);
+    border: 1px solid var(--border);
+    background: var(--vscode-input-background, rgba(128,128,128,0.08));
+    color: var(--vscode-foreground);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 18px;
+  }
+  .pill:hover { background: var(--hover); }
+  .pill .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
+  .pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .base-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .base-arrow { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+  .base-pill { flex: 1; min-width: 0; justify-content: space-between; padding: 2px 8px; }
+  .wt-pill { max-width: 44%; flex-shrink: 0; padding: 2px 7px; font-size: 11.5px; }
+
+  .stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .ins { color: var(--green); }
+  .del { color: var(--red); }
+
+  .icon-btn {
+    width: 22px;
+    height: 22px;
+    border: none;
+    background: transparent;
+    color: var(--vscode-foreground);
+    border-radius: 5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.78;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover { background: var(--hover); opacity: 1; }
+  .icon-btn.active { color: var(--accent); opacity: 1; }
+  .icon-btn svg {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .filter-input {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 7px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--vscode-input-background);
+    color: var(--vscode-input-foreground);
+    font-size: 12px;
+    outline: none;
+  }
+  .filter-input:focus { border-color: var(--accent); }
+
+  .review-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 3px 6px 3px 8px;
+    border-radius: 6px;
+    background: var(--vscode-input-background, rgba(128,128,128,0.08));
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .review-copy-btn {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--vscode-foreground);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .review-copy-btn:hover { color: var(--accent); }
+  .review-copy-btn.copied { color: var(--green); }
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    min-width: 150px;
+    background: var(--menu-bg);
+    color: var(--menu-fg);
+    border: 1px solid var(--menu-border);
+    border-radius: 7px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.24);
+    padding: 4px;
+  }
+
+  .meta-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 0 2px;
+  }
+
+  /* Dropdowns */
+  .dropdown-backdrop { position: fixed; inset: 0; z-index: 40; }
+  .dropdown {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: 36px;
+    z-index: 50;
+    background: var(--menu-bg);
+    color: var(--menu-fg);
+    border: 1px solid var(--menu-border);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+    padding: 4px;
+    max-height: 75vh;
+    overflow-y: auto;
+  }
+  .dropdown.lower { top: 64px; }
+  .menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+  .menu-item:hover { background: var(--hover); }
+  .menu-item-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .menu-item-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .menu-item-detail {
+    font-size: 11px;
+    color: var(--muted);
+    flex-shrink: 0;
+    max-width: 85px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .menu-check { font-size: 12px; color: var(--accent); flex-shrink: 0; }
+  .menu-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+  .menu-section { font-size: 11px; color: var(--muted); padding: 5px 9px 2px 9px; font-weight: 600; }
+  .menu-back {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 6px;
+  }
+  .menu-back:hover { background: var(--hover); color: var(--vscode-foreground); }
+  .search-box {
+    width: 100%;
+    padding: 5px 8px;
+    margin-bottom: 4px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--vscode-input-background);
+    color: var(--vscode-input-foreground);
+    font-size: 12px;
+    outline: none;
+  }
+  .search-box:focus { border-color: var(--accent); }
+  .seg-row {
+    display: flex;
+    gap: 4px;
+    padding: 2px 4px 5px 4px;
+  }
+  .seg-btn {
+    flex: 1;
+    padding: 3px 6px;
+    font-size: 11.5px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    text-align: center;
+  }
+  .seg-btn.active {
+    background: var(--hover);
+    color: var(--vscode-foreground);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Native VS Code tree look: fixed 22px row height, zero hover jitter */
+  .file-list { padding: 3px 0 18px 0; }
+  .file-row, .folder-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 8px;
+    cursor: pointer;
+    height: 22px;
+    line-height: 22px;
+    overflow: hidden;
+  }
+  .file-row:hover, .folder-row:hover { background: var(--hover); }
+  .file-row.active {
+    background: var(--vscode-list-inactiveSelectionBackground, var(--hover));
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .file-row.viewed { opacity: 0.48; }
+  .file-row.viewed:hover { opacity: 0.85; }
+
+  .indent-guides {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+  .indent-guide {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(128, 128, 128, 0.14);
+  }
+
+  /* Crisp Seti-style language badge (matching built-in VS Code Git) */
+  .lang-icon {
+    width: 16px;
+    text-align: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: -0.4px;
+    flex-shrink: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .status-letter {
+    width: 12px;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+    opacity: 0.9;
+  }
+  .status-M { color: var(--amber); }
+  .status-A, .status-U { color: var(--green); }
+  .status-D { color: var(--red); }
+  .status-R, .status-T, .status-C { color: var(--teal); }
+
+  .file-main {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+  .file-name {
+    font-weight: 400;
+    color: var(--vscode-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+    max-width: 74%;
+  }
+  .file-name.full { max-width: 100%; }
+  .file-name.deleted { color: var(--muted); text-decoration: line-through; }
+  .file-dir {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .file-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  /* Hide stats with visibility:hidden on hover -> zero layout jump AND zero half-clipped numbers */
+  .file-row:hover .file-stats,
+  .file-row:hover .status-letter { visibility: hidden; }
+  .file-actions {
+    position: absolute;
+    right: 6px;
+    top: 0;
+    bottom: 0;
+    display: none;
+    align-items: center;
+    gap: 1px;
+  }
+  .file-row:hover .file-actions { display: inline-flex; }
+
+  .folder-row { font-size: 12.5px; color: var(--vscode-foreground); font-weight: 400; }
+  .folder-chev {
+    width: 14px;
+    height: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--vscode-foreground);
+    opacity: 0.7;
+    flex-shrink: 0;
+  }
+  .folder-chev svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .folder-icon { width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 1.6; flex-shrink: 0; }
+  .folder-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .folder-count { font-size: 11px; color: var(--muted); flex-shrink: 0; opacity: 0.8; }
+  .wt-badge {
+    font-size: 10px;
+    padding: 0 5px;
+    line-height: 15px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .wt-path {
+    font-size: 11px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    opacity: 0.78;
+  }
+
+  .empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .error-box {
+    margin: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(220,38,38,0.12);
+    color: var(--red);
+    font-size: 12px;
+    word-break: break-word;
+  }
+</style>
+</head>
+<body>
+  <div id="app"></div>
+<script nonce="${nonce}">
+const vscode = acquireVsCodeApi();
+
+let state = null;
+let openMenu = null; // null | 'mode' | 'commits' | 'base' | 'worktree'
+let dropdownTop = 38;
+let ctxMenu = null; // null | { x, y, path, status }
+let copiedJustNow = false;
+let copiedTimer = null;
+let baseQuery = '';
+let showFilter = false;
+let fileFilter = '';
+let collapsedFolders = new Set();
+
+const STATUS_RANK = { M: 0, A: 1, U: 2, D: 3, R: 4, T: 5, C: 6 };
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtNum(n) { return n.toLocaleString('en-US'); }
+
+function renderStats(ins, del, isBinary) {
+  if (isBinary) return '<span class="file-stats" style="color:var(--muted)">bin</span>';
+  let html = '<span class="file-stats">';
+  if (ins > 0) html += '<span class="ins">+' + fmtNum(ins) + '</span>';
+  if (del > 0) html += '<span class="del">-' + fmtNum(del) + '</span>';
+  html += '</span>';
+  return html;
+}
+
+function getFilteredSortedFiles() {
+  if (!state) return [];
+  const q = fileFilter.trim().toLowerCase();
+  let list = q
+    ? state.files.filter(f => f.dstRelPath.toLowerCase().includes(q) || f.fileName.toLowerCase().includes(q))
+    : state.files.slice();
+
+  if (state.sortOrder === 'changes') {
+    list.sort((a, b) => ((b.insertions || 0) + (b.deletions || 0)) - ((a.insertions || 0) + (a.deletions || 0)) || a.dstRelPath.localeCompare(b.dstRelPath));
+  } else if (state.sortOrder === 'status') {
+    list.sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || a.dstRelPath.localeCompare(b.dstRelPath));
+  } else {
+    list.sort((a, b) => a.dstRelPath.localeCompare(b.dstRelPath));
+  }
+  return list;
+}
+
+function renderFileActions(f) {
+  const t = state.i18n;
+  const canStage = state.mode === 'unstaged' || state.mode === 'uncommitted';
+  const canUnstage = state.mode === 'staged';
+  const canDiscard = state.mode === 'unstaged' || state.mode === 'uncommitted';
+
+  let html = '<span class="file-actions">';
+  if (f.status !== 'D') {
+    html += '<button class="icon-btn" data-act="openFile" data-path="' + esc(f.dstAbsPath) + '" title="' + esc(t.openFileTip) + '">'
+      + '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></button>';
+  }
+  if (canDiscard) {
+    html += '<button class="icon-btn" data-act="discardFile" data-path="' + esc(f.dstAbsPath) + '" title="' + esc(t.discardTip) + '">'
+      + '<svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>';
+  }
+  if (canStage) {
+    html += '<button class="icon-btn" data-act="stageFile" data-path="' + esc(f.dstAbsPath) + '" title="' + esc(t.stageTip) + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>';
+  }
+  if (canUnstage) {
+    html += '<button class="icon-btn" data-act="unstageFile" data-path="' + esc(f.dstAbsPath) + '" title="' + esc(t.unstageTip) + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>';
+  }
+  html += '</span>';
+  return html;
+}
+
+function renderIndentGuides(depth) {
+  if (depth <= 0) return '';
+  let html = '<span class="indent-guides">';
+  for (let i = 0; i < depth; i++) {
+    html += '<span class="indent-guide" style="left:' + (14 + i * 8) + 'px"></span>';
+  }
+  html += '</span>';
+  return html;
+}
+
+function renderFileRow(f, depth, showDir) {
+  const isActive = state.activeFilePath && f.dstAbsPath === state.activeFilePath;
+  const padLeft = 12 + depth * 8;
+  return '<div class="file-row' + (isActive ? ' active' : '') + '" data-file="' + esc(f.dstAbsPath) + '" style="padding-left:' + padLeft + 'px" title="' + esc(f.dstRelPath) + '">'
+    + renderIndentGuides(depth)
+    + '<span class="file-main">'
+    + '<span class="file-name' + (f.status === 'D' ? ' deleted' : '') + (showDir ? '' : ' full') + '">' + esc(f.fileName) + '</span>'
+    + (showDir && f.dirPath ? '<span class="file-dir">' + esc(f.dirPath) + '</span>' : '')
+    + '</span>'
+    + renderStats(f.insertions || 0, f.deletions || 0, f.isBinary)
+    + '<span class="status-letter status-' + esc(f.status) + '">' + esc(f.status) + '</span>'
+    + renderFileActions(f)
+    + '</div>';
+}
+
+function buildTree(files) {
+  const root = { name: '', path: '', folders: new Map(), files: [] };
+  for (const f of files) {
+    const parts = f.dirPath ? f.dirPath.split('/') : [];
+    let node = root;
+    let curPath = '';
+    for (const part of parts) {
+      curPath = curPath ? curPath + '/' + part : part;
+      if (!node.folders.has(part)) {
+        node.folders.set(part, { name: part, path: curPath, folders: new Map(), files: [] });
+      }
+      node = node.folders.get(part);
+    }
+    node.files.push(f);
+  }
+  function compact(node) {
+    for (const [key, child] of Array.from(node.folders.entries())) {
+      compact(child);
+      if (child.files.length === 0 && child.folders.size === 1) {
+        const [, onlyGrand] = Array.from(child.folders.entries())[0];
+        onlyGrand.name = child.name + '/' + onlyGrand.name;
+        node.folders.delete(key);
+        node.folders.set(onlyGrand.name, onlyGrand);
+      }
+    }
+  }
+  compact(root);
+  return root;
+}
+
+function countTreeFiles(node) {
+  let c = node.files.length;
+  for (const child of node.folders.values()) c += countTreeFiles(child);
+  return c;
+}
+
+function sumTreeChanges(node) {
+  let total = 0;
+  for (const f of node.files) total += (f.insertions || 0) + (f.deletions || 0);
+  for (const child of node.folders.values()) total += sumTreeChanges(child);
+  return total;
+}
+
+function renderTreeNodes(node, depth) {
+  let html = '';
+  const folderList = Array.from(node.folders.values()).sort((a, b) => {
+    if (state.sortOrder === 'changes') {
+      return sumTreeChanges(b) - sumTreeChanges(a) || a.name.localeCompare(b.name);
+    }
+    return a.name.localeCompare(b.name);
+  });
+  for (const folder of folderList) {
+    const collapsed = collapsedFolders.has(folder.path);
+    const pad = 8 + depth * 8;
+    const chevSvg = collapsed
+      ? '<svg viewBox="0 0 16 16"><polyline points="6 4 10 8 6 12"/></svg>'
+      : '<svg viewBox="0 0 16 16"><polyline points="4 6 8 10 12 6"/></svg>';
+    html += '<div class="folder-row" data-folder="' + esc(folder.path) + '" style="padding-left:' + pad + 'px" title="' + esc(folder.path) + '">'
+      + renderIndentGuides(depth)
+      + '<span class="folder-chev">' + chevSvg + '</span>'
+      + '<span class="folder-name">' + esc(folder.name) + '</span>'
+      + '<span class="folder-count">' + countTreeFiles(folder) + '</span>'
+      + '</div>';
+    if (!collapsed) {
+      html += renderTreeNodes(folder, depth + 1);
+    }
+  }
+  for (const f of node.files) {
+    html += renderFileRow(f, depth, false);
+  }
+  return html;
+}
+
+function render() {
+  const app = document.getElementById('app');
+  if (!state) {
+    app.innerHTML = '<div class="empty">...</div>';
+    return;
+  }
+  const t = state.i18n;
+  if (!state.hasRepo) {
+    app.innerHTML = '<div class="empty">' + esc(t.noRepo) + '</div>';
+    return;
+  }
+
+  const modeLabel = t.modes[state.mode] || t.modes.branch;
+  const totalStats = '<span class="stats">'
+    + (state.totalInsertions > 0 ? '<span class="ins">+' + fmtNum(state.totalInsertions) + '</span>' : '')
+    + (state.totalDeletions > 0 ? '<span class="del">-' + fmtNum(state.totalDeletions) + '</span>' : '')
+    + '</span>';
+
+  const sortLabel = state.sortOrder === 'changes' ? t.sortChanges : (state.sortOrder === 'status' ? t.sortStatus : t.sortPath);
+
+  // Context row: optional worktree pill (only if >1 worktree)
+  const activeWt = state.worktrees.find(w => w.active);
+  const wtPill = state.worktrees.length > 1 && activeWt
+    ? '<button class="pill wt-pill" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.path) + '">'
+      + '<span class="pill-text">' + esc(activeWt.name) + '</span><span class="chev">▾</span></button>'
+    : '';
+
+  let contextRow = '';
+  if (state.mode === 'branch') {
+    const stratTag = state.branchStrategy === 'direct' ? ' · ' + t.diffModeDirect : '';
+    contextRow = '<div class="base-row">'
+      + wtPill
+      + '<span class="base-arrow">→</span>'
+      + '<button class="pill base-pill" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
+      + '<span class="pill-text">' + esc((state.baseLabel || state.baseRef) + stratTag) + '</span>'
+      + '<span class="chev">▾</span>'
+      + '</button></div>';
+  } else if (state.mode === 'commit' && state.selectedCommit) {
+    contextRow = '<div class="base-row">'
+      + wtPill
+      + '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(state.selectedCommit.subject) + '">'
+      + '<span class="pill-text">' + esc(state.selectedCommit.subject || state.selectedCommit.shortHash) + '</span>'
+      + '<span class="chev">▾</span>'
+      + '</button></div>';
+  } else if (wtPill) {
+    contextRow = '<div class="base-row">' + wtPill + '</div>';
+  }
+
+  const filterBar = showFilter
+    ? '<div class="filter-bar">'
+      + '<input class="filter-input" id="file-filter" type="text" placeholder="' + esc(t.filterFilesPlaceholder) + '" value="' + esc(fileFilter) + '" />'
+      + '<button class="pill" data-act="cycleSortOrder" title="' + esc(t.sortTip) + '" style="padding:2px 7px;font-size:11px;flex-shrink:0">' + esc(sortLabel) + '</button>'
+      + '</div>'
+    : '';
+
+  const reviewBar = state.reviewCount > 0
+    ? '<div class="review-bar">'
+      + '<button class="review-copy-btn' + (copiedJustNow ? ' copied' : '') + '" data-act="copyReviews">'
+      + (copiedJustNow
+          ? '✓ ' + esc(t.copiedFeedback)
+          : esc(t.copyReviewForAI.replace('{n}', String(state.reviewCount))))
+      + '</button>'
+      + '<button class="icon-btn" data-act="clearReviews" title="' + esc(t.clearReviewsTip) + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>'
+      + '</div>'
+    : '';
+
+  const metaStrip = '';
+
+  // Dropdowns (anchored dynamically right below clicked pill)
+  const dropStyle = 'style="top:' + dropdownTop + 'px"';
+  let dropdownHtml = '';
+  if (openMenu === 'mode') {
+    const items = [
+      { id: 'uncommitted', label: t.modes.uncommitted },
+      { id: 'unstaged', label: t.modes.unstaged },
+      { id: 'staged', label: t.modes.staged },
+      { id: 'commit', label: t.modes.commit, submenu: true },
+      { id: 'branch', label: t.modes.branch },
+    ];
+    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>';
+    for (const it of items) {
+      const active = state.mode === it.id;
+      dropdownHtml += '<div class="menu-item" data-mode="' + it.id + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(it.label) + '</span></span>'
+        + (it.submenu
+            ? '<span class="menu-item-detail">' + (active ? '✓ ' : '') + '›</span>'
+            : (active ? '<span class="menu-check">✓</span>' : ''))
+        + '</div>';
+    }
+    dropdownHtml += '</div>';
+  } else if (openMenu === 'commits') {
+    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + '<div class="menu-back" data-act="backToMode">‹ ' + esc(t.backToModes) + '</div>'
+      + '<div class="menu-sep"></div>';
+    if (state.recentCommits.length === 0) {
+      dropdownHtml += '<div class="empty" style="padding:12px">' + esc(t.noCommits) + '</div>';
+    } else {
+      for (const c of state.recentCommits) {
+        const active = state.mode === 'commit' && state.selectedCommit && state.selectedCommit.hash === c.hash;
+        dropdownHtml += '<div class="menu-item" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
+          + '<span class="menu-item-detail">' + (active ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
+          + '</div>';
+      }
+    }
+    dropdownHtml += '</div>';
+  } else if (openMenu === 'base') {
+    const q = baseQuery.trim().toLowerCase();
+    const branches = state.baseOptions.filter(o => o.kind === 'branch' && (!q || o.label.toLowerCase().includes(q) || o.ref.toLowerCase().includes(q)));
+    const commits = state.baseOptions.filter(o => o.kind === 'commit' && (!q || o.label.toLowerCase().includes(q) || o.ref.toLowerCase().includes(q)));
+
+    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + '<input class="search-box" id="base-search" type="text" placeholder="' + esc(t.searchBasePlaceholder) + '" value="' + esc(baseQuery) + '" />'
+      + '<div class="seg-row">'
+      + '<button class="seg-btn' + (state.branchStrategy === 'mergeBase' ? ' active' : '') + '" data-strategy="mergeBase" title="' + esc(t.diffModeMergeBaseTip) + '">' + esc(t.diffModeMergeBase) + '</button>'
+      + '<button class="seg-btn' + (state.branchStrategy === 'direct' ? ' active' : '') + '" data-strategy="direct" title="' + esc(t.diffModeDirectTip) + '">' + esc(t.diffModeDirect) + '</button>'
+      + '</div>';
+
+    if (branches.length > 0) {
+      dropdownHtml += '<div class="menu-section">' + esc(t.sectionBranches) + '</div>';
+      for (const b of branches) {
+        const active = state.baseRef === b.ref;
+        dropdownHtml += '<div class="menu-item" data-base-ref="' + esc(b.ref) + '" data-base-commit="0" data-base-label="' + esc(b.label) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(b.label) + '</span></span>'
+          + (active ? '<span class="menu-check">✓</span>' : '<span class="menu-item-detail">' + esc(b.detail) + '</span>')
+          + '</div>';
+      }
+    }
+    if (commits.length > 0) {
+      dropdownHtml += '<div class="menu-section">' + esc(t.sectionCommitsSince) + '</div>';
+      for (const c of commits) {
+        const active = state.baseRef === c.ref;
+        dropdownHtml += '<div class="menu-item" data-base-ref="' + esc(c.ref) + '" data-base-commit="1" data-base-label="' + esc(c.label) + '" title="' + esc(c.label) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.label) + '</span></span>'
+          + (active ? '<span class="menu-check">✓</span>' : '<span class="menu-item-detail">' + esc(c.detail) + '</span>')
+          + '</div>';
+      }
+    }
+    if (q && branches.length === 0 && commits.length === 0) {
+      const custom = baseQuery.trim();
+      dropdownHtml += '<div class="menu-item" data-base-ref="' + esc(custom) + '" data-base-commit="0" data-base-label="' + esc(custom) + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(t.useCustomBase.replace('{ref}', custom)) + '</span></span>'
+        + '</div>';
+    }
+    dropdownHtml += '</div>';
+  } else if (openMenu === 'worktree') {
+    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + '<div class="menu-section">' + esc(t.sectionWorktrees) + '</div>';
+    for (const wt of state.worktrees) {
+      const showBranch = wt.branch && wt.branch !== wt.name;
+      const subText = showBranch ? wt.branch + ' · ' + wt.shortPath : wt.shortPath;
+      dropdownHtml += '<div class="menu-item" data-wt-path="' + esc(wt.path) + '" title="' + esc(wt.path) + '">'
+        + '<span class="menu-item-left"><span class="menu-item-label">' + esc(wt.name) + '</span>'
+        + (wt.isPrimary ? '<span class="wt-badge">' + esc(t.worktreeWorkspaceBadge) + '</span>' : '')
+        + '<span class="wt-path">' + esc(subText) + '</span>'
+        + '</span>'
+        + (wt.active ? '<span class="menu-check">✓</span>' : '')
+        + '</div>';
+    }
+    dropdownHtml += '</div>';
+  }
+
+  const displayFiles = getFilteredSortedFiles();
+  let bodyHtml = '';
+  if (state.error) {
+    bodyHtml = '<div class="error-box">' + esc(state.error) + '</div>';
+  } else if (state.files.length === 0) {
+    bodyHtml = '<div class="empty">' + esc(state.loading ? t.loading : t.noChanges) + '</div>';
+  } else if (displayFiles.length === 0) {
+    bodyHtml = '<div class="empty">' + esc(t.noMatchFilter) + '</div>';
+  } else if (state.viewMode === 'tree') {
+    const tree = buildTree(displayFiles);
+    bodyHtml = '<div class="file-list">' + renderTreeNodes(tree, 0) + '</div>';
+  } else {
+    bodyHtml = '<div class="file-list">' + displayFiles.map(f => renderFileRow(f, 0, true)).join('') + '</div>';
+  }
+
+  let ctxHtml = '';
+  if (ctxMenu) {
+    const left = Math.min(ctxMenu.x, Math.max(8, window.innerWidth - 160));
+    const top = Math.min(ctxMenu.y, Math.max(8, window.innerHeight - 150));
+    ctxHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div>'
+      + '<div class="ctx-menu" style="left:' + left + 'px;top:' + top + 'px">'
+      + '<div class="menu-item" data-act="openDiff" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openDiffLabel) + '</span></div>'
+      + (ctxMenu.status !== 'D'
+          ? '<div class="menu-item" data-act="openFile" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.openFileTip) + '</span></div>'
+          : '')
+      + '<div class="menu-sep"></div>'
+      + '<div class="menu-item" data-act="copyAbsPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyAbsPathLabel) + '</span></div>'
+      + '<div class="menu-item" data-act="copyRelPath" data-path="' + esc(ctxMenu.path) + '"><span class="menu-item-label">' + esc(t.copyPathTip) + '</span></div>'
+      + '</div>';
+  }
+
+  app.innerHTML = ''
+    + '<div class="toolbar">'
+    + '  <div class="row">'
+    + '    <div class="row-left">'
+    + '      <button class="pill" data-act="openModeMenu">'
+    + '        <span class="pill-text">' + esc(modeLabel) + '</span><span class="chev">▾</span>'
+    + '      </button>'
+    + '      ' + totalStats
+    + '    </div>'
+    + '    <div class="row-actions">'
+    + '      <button class="icon-btn" data-act="openAllChanges" title="' + esc(t.openAllDiffTip) + '">'
+    + '        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="6" y1="9" x2="9" y2="9"/><line x1="15" y1="9" x2="18" y2="9"/><line x1="15" y1="13" x2="18" y2="13"/></svg>'
+    + '      </button>'
+    + '      <button class="icon-btn' + (showFilter || state.sortOrder !== 'path' ? ' active' : '') + '" data-act="toggleFilter" title="' + esc(t.filterTip + ' / ' + t.sortTip) + '">'
+    + '        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+    + '      </button>'
+    + '      <button class="icon-btn" data-act="toggleViewMode" title="' + esc(state.viewMode === 'tree' ? t.viewListTip : t.viewTreeTip) + '">'
+    + (state.viewMode === 'tree'
+        ? '<svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>'
+        : '<svg viewBox="0 0 24 24"><path d="M3 6h5l2 2h11v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></svg>')
+    + '      </button>'
+    + '      <button class="icon-btn" data-act="refresh" title="' + esc(t.refreshTip) + '">'
+    + '        <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>'
+    + '      </button>'
+    + '    </div>'
+    + '  </div>'
+    + '  ' + contextRow
+    + '  ' + filterBar
+    + '  ' + reviewBar
+    + '  ' + metaStrip
+    + '</div>'
+    + dropdownHtml
+    + ctxHtml
+    + bodyHtml;
+}
+
+// Single delegated click listener for high performance
+document.getElementById('app').addEventListener('click', e => {
+  const actEl = e.target.closest('[data-act]');
+  if (actEl) {
+    e.stopPropagation();
+    const act = actEl.getAttribute('data-act');
+    const p = actEl.getAttribute('data-path');
+    switch (act) {
+      case 'openModeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'mode' ? null : 'mode'; render(); return;
+      case 'openBaseMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); baseQuery = ''; openMenu = openMenu === 'base' ? null : 'base'; render(); document.getElementById('base-search')?.focus(); return;
+      case 'openCommitsMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'commits' ? null : 'commits'; render(); return;
+      case 'openWorktreeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'worktree' ? null : 'worktree'; render(); return;
+      case 'backToMode': openMenu = 'mode'; render(); return;
+      case 'closeMenu': openMenu = null; ctxMenu = null; render(); return;
+      case 'toggleFilter': showFilter = !showFilter; if (!showFilter) fileFilter = ''; render(); if (showFilter) document.getElementById('file-filter')?.focus(); return;
+      case 'openAllChanges': vscode.postMessage({ type: 'openAllChanges' }); return;
+      case 'toggleViewMode': vscode.postMessage({ type: 'toggleViewMode' }); return;
+      case 'cycleSortOrder': vscode.postMessage({ type: 'cycleSortOrder' }); return;
+      case 'refresh': vscode.postMessage({ type: 'refresh' }); return;
+      case 'copyReviews': vscode.postMessage({ type: 'copyReviews' }); return;
+      case 'clearReviews': vscode.postMessage({ type: 'clearReviews' }); return;
+      case 'toggleViewed': vscode.postMessage({ type: 'toggleViewed', dstAbsPath: p }); return;
+      case 'openDiff': ctxMenu = null; render(); vscode.postMessage({ type: 'openDiff', dstAbsPath: p }); return;
+      case 'openFile': ctxMenu = null; render(); vscode.postMessage({ type: 'openFile', dstAbsPath: p }); return;
+      case 'copyAbsPath': ctxMenu = null; render(); vscode.postMessage({ type: 'copyAbsPath', dstAbsPath: p }); return;
+      case 'copyRelPath': ctxMenu = null; render(); vscode.postMessage({ type: 'copyRelPath', dstAbsPath: p }); return;
+      case 'stageFile': vscode.postMessage({ type: 'stageFile', dstAbsPath: p }); return;
+      case 'unstageFile': vscode.postMessage({ type: 'unstageFile', dstAbsPath: p }); return;
+      case 'discardFile': vscode.postMessage({ type: 'discardFile', dstAbsPath: p }); return;
+    }
+  }
+
+  const modeEl = e.target.closest('[data-mode]');
+  if (modeEl) {
+    const m = modeEl.getAttribute('data-mode');
+    if (m === 'commit') { openMenu = 'commits'; render(); }
+    else { openMenu = null; vscode.postMessage({ type: 'setMode', mode: m }); render(); }
+    return;
+  }
+
+  const stratEl = e.target.closest('[data-strategy]');
+  if (stratEl) {
+    vscode.postMessage({ type: 'setBranchStrategy', strategy: stratEl.getAttribute('data-strategy') });
+    return;
+  }
+
+  const commitEl = e.target.closest('[data-commit]');
+  if (commitEl) {
+    openMenu = null;
+    vscode.postMessage({ type: 'selectCommit', hash: commitEl.getAttribute('data-commit') });
+    render();
+    return;
+  }
+
+  const baseEl = e.target.closest('[data-base-ref]');
+  if (baseEl) {
+    openMenu = null;
+    vscode.postMessage({
+      type: 'setBase',
+      ref: baseEl.getAttribute('data-base-ref'),
+      isCommit: baseEl.getAttribute('data-base-commit') === '1',
+      label: baseEl.getAttribute('data-base-label'),
+    });
+    render();
+    return;
+  }
+
+  const wtEl = e.target.closest('[data-wt-path]');
+  if (wtEl) {
+    openMenu = null;
+    vscode.postMessage({ type: 'selectWorktree', path: wtEl.getAttribute('data-wt-path') });
+    render();
+    return;
+  }
+
+  const folderEl = e.target.closest('[data-folder]');
+  if (folderEl) {
+    const folder = folderEl.getAttribute('data-folder');
+    if (collapsedFolders.has(folder)) collapsedFolders.delete(folder);
+    else collapsedFolders.add(folder);
+    render();
+    return;
+  }
+
+  const fileEl = e.target.closest('[data-file]');
+  if (fileEl) {
+    vscode.postMessage({ type: 'openDiff', dstAbsPath: fileEl.getAttribute('data-file') });
+  }
+});
+
+// Delegated input & keydown listeners
+document.getElementById('app').addEventListener('input', e => {
+  if (e.target.id === 'base-search') {
+    baseQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    render();
+    const next = document.getElementById('base-search');
+    if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+  } else if (e.target.id === 'file-filter') {
+    fileFilter = e.target.value;
+    const pos = e.target.selectionStart;
+    render();
+    const next = document.getElementById('file-filter');
+    if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+  }
+});
+
+document.getElementById('app').addEventListener('keydown', e => {
+  if (e.target.id === 'base-search') {
+    if (e.key === 'Enter' && baseQuery.trim()) {
+      const val = baseQuery.trim();
+      openMenu = null;
+      vscode.postMessage({ type: 'setBase', ref: val, isCommit: false, label: val });
+      render();
+    } else if (e.key === 'Escape') {
+      openMenu = null;
+      render();
+    }
+  } else if (e.target.id === 'file-filter' && e.key === 'Escape') {
+    showFilter = false;
+    fileFilter = '';
+    render();
+  }
+});
+
+// Native-like right-click context menu on file rows
+document.getElementById('app').addEventListener('contextmenu', e => {
+  const fileEl = e.target.closest('[data-file]');
+  if (!fileEl) return;
+  e.preventDefault();
+  const dstPath = fileEl.getAttribute('data-file');
+  const fileObj = state?.files?.find(f => f.dstAbsPath === dstPath);
+  openMenu = null;
+  ctxMenu = { x: e.clientX, y: e.clientY, path: dstPath, status: fileObj?.status || 'M' };
+  render();
+});
+
+window.addEventListener('message', event => {
+  if (event.data?.type === 'state') {
+    state = event.data.payload;
+    render();
+  } else if (event.data?.type === 'reviewsCopied') {
+    copiedJustNow = true;
+    render();
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => { copiedJustNow = false; render(); }, 1800);
+  }
+});
+
+vscode.postMessage({ type: 'ready' });
+</script>
+</body>
+</html>`;
+    }
+
+    dispose(): void {
+        this.repoWatcher?.dispose();
+        this.disposables.forEach(d => d.dispose());
+    }
+}
