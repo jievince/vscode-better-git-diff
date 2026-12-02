@@ -17,7 +17,6 @@ import { normalizePath } from './fsUtils';
 import { debounce } from './git/decorators';
 import { getStrings, I18nStrings } from './i18n';
 import { ReviewCommentManager } from './reviewComments';
-import { SetiIconResolver } from './setiIcons';
 import { NAMESPACE } from './constants';
 
 export type DiffMode = 'branch' | 'uncommitted' | 'unstaged' | 'staged' | 'commit';
@@ -43,8 +42,6 @@ interface SerializedFile {
     insertions: number | null;
     deletions: number | null;
     isBinary: boolean;
-    iconChar: string;
-    iconColor: string;
 }
 
 interface SerializedWorktree {
@@ -99,7 +96,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     private sortOrder: SortOrder = 'path';
 
     private activeFilePath = '';
-    private readonly setiIcons: SetiIconResolver;
 
     private files: IDiffStatus[] = [];
     private baseOptions: BaseOption[] = [];
@@ -119,7 +115,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
         private readonly reviewManager: ReviewCommentManager,
         private readonly extensionPath: string,
     ) {
-        this.setiIcons = new SetiIconResolver(extensionPath);
         this.viewMode = this.globalState.get<ViewMode>('bdv.viewMode', 'tree');
         this.sortOrder = this.globalState.get<SortOrder>('bdv.sortOrder', 'path');
         this.commitScope = this.globalState.get<CommitScope>('bdv.commitScope', 'single');
@@ -129,7 +124,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             this.gitApi.onDidCloseRepository(() => this.scheduleRefresh()),
             this.gitApi.onDidChangeState(() => this.scheduleRefresh()),
             this.reviewManager.onDidChangeCount(() => this.postState()),
-            window.onDidChangeActiveColorTheme(() => this.postState()),
             workspace.onDidChangeConfiguration(e => {
                 if (e.affectsConfiguration(NAMESPACE)) {
                     void this.refresh();
@@ -661,7 +655,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 totalDeletions += del;
             }
             const fileName = path.basename(f.dstAbsPath);
-            const icon = this.setiIcons.resolve(fileName);
             return {
                 srcAbsPath: f.srcAbsPath,
                 dstAbsPath: f.dstAbsPath,
@@ -672,8 +665,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
                 insertions: ins,
                 deletions: del,
                 isBinary: f.stats?.isBinary ?? false,
-                iconChar: icon?.char || '',
-                iconColor: icon?.color || '',
             };
         });
 
@@ -727,8 +718,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
 
     private getHtml(webview: WebviewView['webview']): string {
         const nonce = crypto.randomBytes(16).toString('base64');
-        const setiFontUri = webview.asWebviewUri(Uri.file(path.join(this.extensionPath, 'resources', 'seti', 'seti.woff')));
-        const csp = `default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+        const csp = `default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
 
         return /* html */ `<!DOCTYPE html>
 <html>
@@ -737,12 +727,6 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
-  @font-face {
-    font-family: 'seti';
-    src: url('${setiFontUri}') format('woff');
-    font-weight: normal;
-    font-style: normal;
-  }
   :root {
     --pill-radius: 999px;
     --green: var(--vscode-gitDecoration-addedResourceForeground, #16a34a);
@@ -1066,28 +1050,13 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     background: rgba(128, 128, 128, 0.14);
   }
 
-  /* VS Code native Seti file icon font */
-  .seti-icon {
-    font-family: 'seti';
-    font-size: 18px;
-    line-height: 1;
-    width: 16px;
-    text-align: center;
+  /* Git status badge icons (matching Git Tree Compare) */
+  .status-badge {
+    width: 14px;
+    height: 14px;
     flex-shrink: 0;
-    -webkit-font-smoothing: antialiased;
+    display: block;
   }
-  .status-letter {
-    width: 12px;
-    text-align: center;
-    font-size: 11px;
-    font-weight: 600;
-    flex-shrink: 0;
-    opacity: 0.9;
-  }
-  .status-M { color: var(--amber); }
-  .status-A, .status-U { color: var(--green); }
-  .status-D { color: var(--red); }
-  .status-R, .status-T, .status-C { color: var(--teal); }
 
   .file-main {
     display: flex;
@@ -1127,8 +1096,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     flex-shrink: 0;
   }
   /* Hide stats with visibility:hidden on hover -> zero layout jump AND zero half-clipped numbers */
-  .file-row:hover .file-stats,
-  .file-row:hover .status-letter { visibility: hidden; }
+  .file-row:hover .file-stats { visibility: hidden; }
   .file-actions {
     position: absolute;
     right: 6px;
@@ -1152,7 +1120,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     flex-shrink: 0;
   }
   .folder-chev svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .folder-icon { width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 1.6; flex-shrink: 0; }
+  .folder-icon { width: 14px; height: 14px; stroke: var(--vscode-foreground); opacity: 0.75; fill: none; stroke-width: 1.3; flex-shrink: 0; }
   .folder-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .folder-count { font-size: 11px; color: var(--muted); flex-shrink: 0; opacity: 0.8; }
   .wt-badge {
@@ -1278,21 +1246,37 @@ function renderIndentGuides(depth) {
   return html;
 }
 
+const STATUS_BADGE_COLORS = {
+  A: '#3c8746',
+  M: '#1B80B2',
+  D: '#9E121D',
+  R: '#CC6633',
+  U: '#6C6C6C',
+  C: '#7F4E7E',
+  T: '#E700EF',
+};
+
+function renderStatusBadge(status) {
+  const fill = STATUS_BADGE_COLORS[status] || '#6C6C6C';
+  return '<svg class="status-badge" viewBox="0 0 100 100" aria-hidden="true">'
+    + '<rect fill="' + fill + '" x="0" y="0" width="100" height="100" rx="35" ry="35"/>'
+    + '<text x="50" y="75" font-size="75" text-anchor="middle" style="font-family:Menlo,Monaco,Consolas,monospace;" fill="#ffffff">' + esc(status) + '</text>'
+    + '</svg>';
+}
+
+const FOLDER_ICON_SVG = '<svg class="folder-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.5A1 1 0 0 1 2.5 2.5h3.7l1.3 1.5h6a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9z" stroke-linejoin="round"/></svg>';
+
 function renderFileRow(f, depth, showDir) {
   const isActive = state.activeFilePath && f.dstAbsPath === state.activeFilePath;
   const padLeft = 10 + depth * 8;
-  const iconHtml = f.iconChar
-    ? '<span class="seti-icon" style="color:' + esc(f.iconColor) + '">' + esc(f.iconChar) + '</span>'
-    : '';
   return '<div class="file-row' + (isActive ? ' active' : '') + '" data-file="' + esc(f.dstAbsPath) + '" style="padding-left:' + padLeft + 'px" title="' + esc(f.dstRelPath) + '">'
     + renderIndentGuides(depth)
-    + iconHtml
+    + renderStatusBadge(f.status)
     + '<span class="file-main">'
     + '<span class="file-name' + (f.status === 'D' ? ' deleted' : '') + (showDir ? '' : ' full') + '">' + esc(f.fileName) + '</span>'
     + (showDir && f.dirPath ? '<span class="file-dir">' + esc(f.dirPath) + '</span>' : '')
     + '</span>'
     + renderStats(f.insertions || 0, f.deletions || 0, f.isBinary)
-    + '<span class="status-letter status-' + esc(f.status) + '">' + esc(f.status) + '</span>'
     + renderFileActions(f)
     + '</div>';
 }
@@ -1357,6 +1341,7 @@ function renderTreeNodes(node, depth) {
     html += '<div class="folder-row" data-folder="' + esc(folder.path) + '" style="padding-left:' + pad + 'px" title="' + esc(folder.path) + '">'
       + renderIndentGuides(depth)
       + '<span class="folder-chev">' + chevSvg + '</span>'
+      + FOLDER_ICON_SVG
       + '<span class="folder-name">' + esc(folder.name) + '</span>'
       + '<span class="folder-count">' + countTreeFiles(folder) + '</span>'
       + '</div>';
