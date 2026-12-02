@@ -459,6 +459,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             this.recentCommits = [];
             this.worktrees = [];
             this.error = null;
+            this.loading = this.gitApi.state !== 'initialized';
             this.postState();
             return;
         }
@@ -938,7 +939,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   .pill .chev, .mode-btn .chev, .sub-btn .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
   .pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  /* Style C: Borderless bold mode trigger on Row 1 */
+  /* Style A: VS Code / Cursor native flat borderless dropdown triggers */
   .mode-btn {
     display: inline-flex;
     align-items: center;
@@ -946,7 +947,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     padding: 2px 6px 2px 4px;
     margin-left: -4px;
     border: none;
-    border-radius: 5px;
+    border-radius: 4px;
     background: transparent;
     color: var(--vscode-foreground);
     font-size: 13px;
@@ -957,47 +958,32 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   }
   .mode-btn:hover { background: var(--hover); }
 
-  /* Row 2: 6px lightweight rounded-rectangle triggers (target + worktree) */
   .sub-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 6px;
     min-width: 0;
   }
   .sub-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--vscode-input-background, rgba(128,128,128,0.06));
-    color: var(--vscode-foreground);
+    gap: 4px;
+    padding: 1px 6px 1px 4px;
+    margin-left: -4px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
     font-size: 12px;
-    font-weight: 450;
+    font-weight: 400;
     cursor: pointer;
     min-width: 0;
-    max-width: 100%;
+    max-width: calc(100% + 4px);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     line-height: 18px;
   }
-  .sub-btn:hover { background: var(--hover); border-color: var(--muted); }
-  .sub-btn svg {
-    width: 12px;
-    height: 12px;
-    stroke: currentColor;
-    fill: none;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    opacity: 0.72;
-    flex-shrink: 0;
-  }
-  .wt-btn { max-width: 46%; flex-shrink: 0; color: var(--muted); }
-  .wt-btn.non-primary { color: var(--vscode-foreground); border-color: var(--accent); }
+  .sub-btn:hover { background: var(--hover); color: var(--vscode-foreground); }
 
   .stats {
     display: inline-flex;
@@ -1631,9 +1617,8 @@ function renderToolbar() {
 
   const activeWt = state.worktrees.find(w => w.active);
   const wtBtn = state.worktrees.length > 1 && activeWt
-    ? '<button class="sub-btn wt-btn' + (!activeWt.isPrimary ? ' non-primary' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
-      + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>'
-      + '<span class="pill-text">' + esc(activeWt.name) + '</span><span class="chev">▾</span></button>'
+    ? '<button class="icon-btn' + (!activeWt.isPrimary ? ' active' : '') + '" data-act="openWorktreeMenu" title="' + esc(t.worktreeTip + ': ' + activeWt.name + ' (' + activeWt.shortPath + ')') + '">'
+      + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></button>'
     : '';
 
   let targetPill = '';
@@ -1678,8 +1663,8 @@ function renderToolbar() {
       + '</div>'
     : '';
 
-  const subRow = (targetPill || wtBtn)
-    ? '<div class="sub-row">' + targetPill + wtBtn + '</div>'
+  const subRow = targetPill
+    ? '<div class="sub-row">' + targetPill + '</div>'
     : '';
 
   el.innerHTML = '<div class="toolbar">'
@@ -1691,6 +1676,7 @@ function renderToolbar() {
     + '      ' + totalStats
     + '    </div>'
     + '    <div class="row-actions">'
+    + '      ' + wtBtn
     + '      <button class="icon-btn" data-act="openAllChanges" title="' + esc(t.openAllDiffTip) + '">'
     + '        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="6" y1="9" x2="9" y2="9"/><line x1="15" y1="9" x2="18" y2="9"/><line x1="15" y1="13" x2="18" y2="13"/></svg>'
     + '      </button>'
@@ -1870,7 +1856,7 @@ function renderBody() {
   }
   const t = state.i18n;
   if (!state.hasRepo) {
-    el.innerHTML = '<div class="empty">' + esc(t.noRepo) + '</div>';
+    el.innerHTML = '<div class="empty">' + esc(state.loading ? t.loading : t.noRepo) + '</div>';
     return;
   }
   const displayFiles = getFilteredSortedFiles();
