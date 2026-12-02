@@ -463,6 +463,17 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             }
             this.baseOptions = baseOptions;
 
+            if (this.baseRef) {
+                const exists = namedRefs.some(r => r.name === this.baseRef);
+                if (!exists) {
+                    try {
+                        await repo.exec(['rev-parse', '--verify', `${this.baseRef}^{commit}`]);
+                    } catch {
+                        this.baseRef = '';
+                        this.baseLabel = '';
+                    }
+                }
+            }
             if (!this.baseRef) {
                 this.baseRef = autoBase || mainlineRefs[0]?.name || 'HEAD';
                 this.baseLabel = this.baseRef;
@@ -506,7 +517,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
             this.files = this.files.filter(f => !f.isSubmodule);
         } catch (e: any) {
             this.log('Refresh failed', e);
-            this.error = e?.message || String(e);
+            const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
+            this.error = stderr || e?.message || String(e);
             this.files = [];
         } finally {
             this.loading = false;
@@ -818,8 +830,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
     font-size: 12px;
   }
   .base-arrow { color: var(--muted); font-size: 11px; flex-shrink: 0; }
-  .base-pill { flex: 1; min-width: 0; justify-content: space-between; padding: 2px 8px; }
-  .wt-pill { max-width: 44%; flex-shrink: 0; padding: 2px 7px; font-size: 11.5px; }
+  .base-pill { min-width: 0; max-width: 100%; padding: 2px 8px; }
+  .wt-pill { max-width: 48%; flex-shrink: 0; padding: 2px 7px; font-size: 11.5px; }
 
   .stats {
     display: inline-flex;
