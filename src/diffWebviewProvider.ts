@@ -830,7 +830,7 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   .row-left {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
     flex: 1;
   }
@@ -862,17 +862,8 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   .pill:hover { background: var(--hover); }
   .pill .chev { opacity: 0.6; font-size: 10px; flex-shrink: 0; }
   .pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  .base-row {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    font-size: 12px;
-  }
-  .base-arrow { color: var(--muted); font-size: 11px; flex-shrink: 0; }
-  .base-pill { min-width: 0; max-width: 100%; padding: 2px 8px; }
-  .wt-pill { max-width: 48%; flex-shrink: 0; padding: 2px 7px; font-size: 11.5px; }
+  .mode-pill { flex-shrink: 0; }
+  .base-pill { min-width: 44px; flex: 0 1 auto; padding: 2px 8px; }
 
   .stats {
     display: inline-flex;
@@ -1011,6 +1002,13 @@ export class DiffWebviewProvider implements WebviewViewProvider, Disposable {
   }
   .menu-item:hover { background: var(--hover); }
   .menu-item.in-range { background: var(--vscode-list-inactiveSelectionBackground, var(--hover)); }
+  .submenu-panel {
+    margin: 2px 4px 4px 10px;
+    padding: 4px 0 2px 6px;
+    border-left: 2px solid var(--border);
+    max-height: 260px;
+    overflow-y: auto;
+  }
   .menu-hint {
     font-size: 11px;
     color: var(--muted);
@@ -1203,6 +1201,8 @@ const vscode = acquireVsCodeApi();
 
 let state = null;
 let openMenu = null; // null | 'mode' | 'commits' | 'base' | 'worktree'
+let commitsSubmenuOpen = false;
+let submenuTimer = null;
 let dropdownTop = 38;
 let ctxMenu = null; // null | { x, y, path, status }
 let copiedJustNow = false;
@@ -1424,14 +1424,12 @@ function render() {
       + '<svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></button>'
     : '';
 
-  let contextRow = '';
+  let targetPill = '';
   if (state.mode === 'branch') {
-    contextRow = '<div class="base-row">'
-      + '<span class="base-arrow">→</span>'
-      + '<button class="pill base-pill" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
+    targetPill = '<button class="pill base-pill" data-act="openBaseMenu" title="' + esc(state.baseLabel || state.baseRef) + '">'
       + '<span class="pill-text">' + esc(state.baseLabel || state.baseRef) + '</span>'
       + '<span class="chev">▾</span>'
-      + '</button></div>';
+      + '</button>';
   } else if (state.mode === 'commit' && state.selectedCommit) {
     const isRange = state.selectedCommitEnd && state.selectedCommitCount > 1;
     const commitPillLabel = isRange
@@ -1443,11 +1441,10 @@ function render() {
     const commitPillTip = isRange
       ? state.selectedCommitEnd.shortHash + '..' + state.selectedCommit.shortHash
       : (state.selectedCommit.shortHash + ' · ' + state.selectedCommit.subject);
-    contextRow = '<div class="base-row">'
-      + '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(commitPillTip) + '">'
+    targetPill = '<button class="pill base-pill" data-act="openCommitsMenu" title="' + esc(commitPillTip) + '">'
       + '<span class="pill-text">' + esc(commitPillLabel) + '</span>'
       + '<span class="chev">▾</span>'
-      + '</button></div>';
+      + '</button>';
   }
 
   const filterBar = showFilter
@@ -1471,6 +1468,30 @@ function render() {
 
   const metaStrip = '';
 
+  // Helper for rendering commit list (used in both hover-expanded submenu and direct commits dropdown)
+  function renderCommitsListHtml() {
+    const cq = commitQuery.trim().toLowerCase();
+    const selectedSet = new Set(state.mode === 'commit' ? (state.selectedCommitHashes || []) : []);
+    const filteredCommits = state.recentCommits.filter(c => {
+      if (!cq) return true;
+      return c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq);
+    });
+    let html = '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
+      + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>';
+    if (filteredCommits.length === 0) {
+      html += '<div class="empty" style="padding:10px">' + esc(t.noCommits) + '</div>';
+    } else {
+      for (const c of filteredCommits) {
+        const active = selectedSet.has(c.hash);
+        html += '<div class="menu-item' + (active ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
+          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
+          + '<span class="menu-item-detail">' + (active ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
+          + '</div>';
+      }
+    }
+    return html;
+  }
+
   // Dropdowns (anchored dynamically right below clicked pill)
   const dropStyle = 'style="top:' + dropdownTop + 'px"';
   let dropdownHtml = '';
@@ -1488,34 +1509,18 @@ function render() {
       dropdownHtml += '<div class="menu-item" data-mode="' + it.id + '">'
         + '<span class="menu-item-left"><span class="menu-item-label">' + esc(it.label) + '</span></span>'
         + (it.submenu
-            ? '<span class="menu-item-detail">' + (active ? '✓ ' : '') + '›</span>'
+            ? '<span class="menu-item-detail">' + (active ? '✓ ' : '') + (commitsSubmenuOpen ? '▾' : '›') + '</span>'
             : (active ? '<span class="menu-check">✓</span>' : ''))
         + '</div>';
-    }
-    dropdownHtml += '</div>';
-  } else if (openMenu === 'commits') {
-    const cq = commitQuery.trim().toLowerCase();
-    const selectedSet = new Set(state.mode === 'commit' ? (state.selectedCommitHashes || []) : []);
-    const filteredCommits = state.recentCommits.filter(c => {
-      if (!cq) return true;
-      return c.subject.toLowerCase().includes(cq) || c.shortHash.toLowerCase().includes(cq);
-    });
-    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
-      + '<div class="menu-back" data-act="backToMode">‹ ' + esc(t.backToModes) + '</div>'
-      + '<input class="search-box" id="commit-search" type="text" placeholder="' + esc(t.searchCommitPlaceholder) + '" value="' + esc(commitQuery) + '" />'
-      + '<div class="menu-hint">' + esc(t.commitRangeHint) + '</div>';
-    if (filteredCommits.length === 0) {
-      dropdownHtml += '<div class="empty" style="padding:12px">' + esc(t.noCommits) + '</div>';
-    } else {
-      for (const c of filteredCommits) {
-        const active = selectedSet.has(c.hash);
-        dropdownHtml += '<div class="menu-item' + (active ? ' in-range' : '') + '" data-commit="' + esc(c.hash) + '" title="' + esc(c.shortHash + ' · ' + c.subject) + '">'
-          + '<span class="menu-item-left"><span class="menu-item-label">' + esc(c.subject || c.shortHash) + '</span></span>'
-          + '<span class="menu-item-detail">' + (active ? '✓ ' : '') + esc(c.relativeDate || c.shortHash) + '</span>'
-          + '</div>';
+      if (it.submenu && commitsSubmenuOpen) {
+        dropdownHtml += '<div class="submenu-panel" data-submenu="commits">' + renderCommitsListHtml() + '</div>';
       }
     }
     dropdownHtml += '</div>';
+  } else if (openMenu === 'commits') {
+    dropdownHtml = '<div class="dropdown-backdrop" data-act="closeMenu"></div><div class="dropdown" ' + dropStyle + '>'
+      + renderCommitsListHtml()
+      + '</div>';
   } else if (openMenu === 'base') {
     const q = baseQuery.trim().toLowerCase();
     const branches = state.baseOptions.filter(o => !q || o.label.toLowerCase().includes(q) || o.ref.toLowerCase().includes(q));
@@ -1592,9 +1597,10 @@ function render() {
     + '<div class="toolbar">'
     + '  <div class="row">'
     + '    <div class="row-left">'
-    + '      <button class="pill" data-act="openModeMenu">'
+    + '      <button class="pill mode-pill" data-act="openModeMenu">'
     + '        <span class="pill-text">' + esc(modeLabel) + '</span><span class="chev">▾</span>'
     + '      </button>'
+    + '      ' + targetPill
     + '      ' + totalStats
     + '    </div>'
     + '    <div class="row-actions">'
@@ -1615,7 +1621,6 @@ function render() {
     + '      </button>'
     + '    </div>'
     + '  </div>'
-    + '  ' + contextRow
     + '  ' + filterBar
     + '  ' + reviewBar
     + '  ' + metaStrip
@@ -1633,12 +1638,12 @@ document.getElementById('app').addEventListener('click', e => {
     const act = actEl.getAttribute('data-act');
     const p = actEl.getAttribute('data-path');
     switch (act) {
-      case 'openModeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'mode' ? null : 'mode'; render(); return;
+      case 'openModeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'mode' ? null : 'mode'; commitsSubmenuOpen = false; commitQuery = ''; render(); return;
       case 'openBaseMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); baseQuery = ''; openMenu = openMenu === 'base' ? null : 'base'; render(); document.getElementById('base-search')?.focus(); return;
-      case 'openCommitsMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'commits' ? null : 'commits'; render(); return;
+      case 'openCommitsMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); commitQuery = ''; openMenu = openMenu === 'commits' ? null : 'commits'; render(); return;
       case 'openWorktreeMenu': dropdownTop = Math.round(actEl.getBoundingClientRect().bottom + 4); openMenu = openMenu === 'worktree' ? null : 'worktree'; render(); return;
-      case 'backToMode': openMenu = 'mode'; render(); return;
-      case 'closeMenu': openMenu = null; ctxMenu = null; render(); return;
+      case 'backToMode': openMenu = 'mode'; commitsSubmenuOpen = false; render(); return;
+      case 'closeMenu': openMenu = null; commitsSubmenuOpen = false; ctxMenu = null; render(); return;
       case 'toggleFilter': showFilter = !showFilter; if (!showFilter) fileFilter = ''; render(); if (showFilter) document.getElementById('file-filter')?.focus(); return;
       case 'openAllChanges': vscode.postMessage({ type: 'openAllChanges' }); return;
       case 'toggleViewMode': vscode.postMessage({ type: 'toggleViewMode' }); return;
@@ -1660,14 +1665,15 @@ document.getElementById('app').addEventListener('click', e => {
   const modeEl = e.target.closest('[data-mode]');
   if (modeEl) {
     const m = modeEl.getAttribute('data-mode');
-    if (m === 'commit') { openMenu = 'commits'; render(); }
-    else { openMenu = null; vscode.postMessage({ type: 'setMode', mode: m }); render(); }
+    if (m === 'commit') { commitsSubmenuOpen = !commitsSubmenuOpen; render(); }
+    else { openMenu = null; commitsSubmenuOpen = false; vscode.postMessage({ type: 'setMode', mode: m }); render(); }
     return;
   }
 
   const commitEl = e.target.closest('[data-commit]');
   if (commitEl) {
     openMenu = null;
+    commitsSubmenuOpen = false;
     commitQuery = '';
     vscode.postMessage({
       type: 'selectCommit',
@@ -1758,10 +1764,42 @@ document.getElementById('app').addEventListener('keydown', e => {
   }
 });
 
+// Hover over "Committed" in mode menu -> auto-expand commit history (Codex style)
+document.getElementById('app').addEventListener('mouseover', e => {
+  if (openMenu !== 'mode') return;
+  const overCommitRow = e.target.closest('[data-mode="commit"]');
+  const overSubmenu = e.target.closest('[data-submenu="commits"]');
+  if (overCommitRow || overSubmenu) {
+    if (submenuTimer) { clearTimeout(submenuTimer); submenuTimer = null; }
+    if (!commitsSubmenuOpen) {
+      submenuTimer = setTimeout(() => {
+        if (openMenu === 'mode' && !commitsSubmenuOpen) {
+          commitsSubmenuOpen = true;
+          render();
+        }
+      }, 90);
+    }
+    return;
+  }
+  const overOtherMode = e.target.closest('[data-mode]');
+  if (overOtherMode && commitsSubmenuOpen) {
+    if (submenuTimer) { clearTimeout(submenuTimer); submenuTimer = null; }
+    submenuTimer = setTimeout(() => {
+      if (openMenu === 'mode' && commitsSubmenuOpen) {
+        commitsSubmenuOpen = false;
+        commitQuery = '';
+        render();
+      }
+    }, 150);
+  }
+});
+
 // Auto-dismiss popups/menus when focus leaves the sidebar or Escape is pressed
 function dismissOverlays() {
+  if (submenuTimer) { clearTimeout(submenuTimer); submenuTimer = null; }
   if (openMenu || ctxMenu) {
     openMenu = null;
+    commitsSubmenuOpen = false;
     ctxMenu = null;
     commitQuery = '';
     baseQuery = '';
